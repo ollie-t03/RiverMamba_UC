@@ -2,16 +2,19 @@
 """
 Turn the per-day parquet files from preprocess.py into:
 - tensors.npz        station x time delay tensor (mean delay per bin) + mask + counts
+- graph.npz          (N, N) subway station adjacency matrix + edge_index aligned with stations
 - events.parquet     filtered stop events with split / bin / node columns
 - splits.json        which days went to train / val / test
 - baseline_results.csv, baseline_by_route.csv   the three trivial baselines
 
 Usage:
-    python build_tensors.py --proc-dir processed --out tensors_out --seed 42
+    python build_tensors.py --proc-dir processed --out tensors_out --gtfs-dir gtfs_archive --seed 42
 """
 import argparse
 import glob
 import json
+import re
+import zipfile
 from collections import Counter
 from pathlib import Path
 
@@ -52,6 +55,35 @@ def read_filtered_day(path, trip_lo, trip_hi, stop_lo, stop_hi):
     for c in ("trip_uid", "route_id", "direction_id", "station"):
         m[c] = m[c].astype(str)
     return m, n_matched, len(m)
+
+
+def load_transfer_edges(gtfs_dir, sidx):
+    """Extract undirected transfer complex edges from GTFS transfers.txt if available."""
+    zips = sorted(Path(gtfs_dir).glob("*.zip"))
+    if not zips:
+        print(f"WARNING: no GTFS .zip archives found in {gtfs_dir}; skipping transfer edges.")
+        return []
+
+    edges = set()
+    with zipfile.ZipFile(zips[-1]) as z:
+        matches = [n for n in z.namelist() if Path(n).name == "transfers.txt"]
+        if not matches:
+            print(f"WARNING: transfers.txt not found in {zips[-1].name}; skipping transfer edges.")
+            return []
+        with z.open(matches[0]) as f:
+            tr = pd.read_csv(f, dtype=str)
+
+    if "from_stop_id" not in tr.columns or "to_stop_id" not in tr.columns:
+        return []
+
+    for u_raw, v_raw in zip(tr["from_stop_id"].dropna(), tr["to_stop_id"].dropna()):
+        u_st = re.sub(r"[NS]$", "", u_raw.strip())
+        v_st = re.sub(r"[NS]$", "", v_raw.strip())
+        if u_st in sidx and v_st in sidx and u_st != v_st:
+            u, v = sidx[u_st], sidx[v_st]
+            edges.add((u, v))
+            edges.add((v, u))
+    return list(edges)
 
 
 def last_observed_index(mask):
@@ -120,7 +152,9 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--proc-dir", default="processed")
     ap.add_argument("--out", default="tensors_out")
-    ap.add_argument("--bin-min", type=int, default=1)
+    ap.add_argument("--gtfs-dir", default=None,
+                    help="optional path to static GTFS archive dir to include transfers.txt hub edges")
+    ap.add_argument("--bin-min", type=int, default=2)
     ap.add_argument("--hist-bin-min", type=int, default=30, help="time-of-day slot for the historical baseline")
     ap.add_argument("--horizon-min", type=float, default=10)
     ap.add_argument("--lookback-min", type=float, default=30)
@@ -128,6 +162,8 @@ def main():
     ap.add_argument("--trip-hi", type=float, default=3600)
     ap.add_argument("--stop-lo", type=float, default=-1800)
     ap.add_argument("--stop-hi", type=float, default=7200)
+    ap.add_argument("--min-edge-trips", type=int, default=10,
+                    help="minimum training-split trip transitions between two stations to keep a track edge")
     ap.add_argument("--seed", type=int, default=42, help="random seed for day-level train/val/test split")
     a = ap.parse_args()
     assert 1440 % a.bin_min == 0, "--bin-min must divide 1440"
@@ -190,9 +226,10 @@ def main():
     n_days = int(max(days)) + 1
     T, N = n_days * bpd, len(stations)
 
-    # ---------------- PASS 2: build tensor + stream events.parquet + train hist ----------------
+    # ---------------- PASS 2: build tensor + graph + stream events.parquet ----------------
     delay_sum = np.zeros((T, N), dtype=np.float64)
     count = np.zeros((T, N), dtype=np.int32)
+    edge_counts = np.zeros((N, N), dtype=np.int32)
 
     hist_sum_1, hist_cnt_1 = Counter(), Counter()
     hist_sum_2, hist_cnt_2 = Counter(), Counter()
@@ -222,9 +259,14 @@ def main():
         np.add.at(delay_sum, (b_arr, n_arr), y_arr)
         np.add.at(count, (b_arr, n_arr), 1)
 
-        # Accumulate historical baseline stats from training split
-        tr = m[m["split"] == "train"]
+        # Accumulate historical baseline stats & track graph edges from training split only
+        tr = m[m["split"] == "train"].sort_values(["trip_uid", "event_sec"], kind="stable")
         if len(tr) > 0:
+            tr_trips = tr["trip_uid"].to_numpy()
+            tr_nodes = tr["node"].to_numpy()
+            valid_step = (tr_trips[:-1] == tr_trips[1:]) & (tr_nodes[:-1] != tr_nodes[1:])
+            np.add.at(edge_counts, (tr_nodes[:-1][valid_step], tr_nodes[1:][valid_step]), 1)
+
             tr_sec = tr["event_sec"].to_numpy()
             tr_y = tr["delay_s"].to_numpy()
             slot = ((tr_sec % 86400) // (a.hist_bin_min * 60)).astype(int)
@@ -256,6 +298,35 @@ def main():
 
     if writer is not None:
         writer.close()
+
+    # Finalize station graph
+    directed_adj = (edge_counts >= a.min_edge_trips).astype(np.uint8)
+    adj = np.maximum(directed_adj, directed_adj.T)
+    n_transfer_edges = 0
+    if a.gtfs_dir is not None:
+        transfer_pairs = load_transfer_edges(a.gtfs_dir, sidx)
+        for u, v in transfer_pairs:
+            if adj[u, v] == 0:
+                adj[u, v] = 1
+                n_transfer_edges += 1
+        n_transfer_edges //= 2
+
+    np.fill_diagonal(adj, 0)
+    edge_index = np.vstack(np.nonzero(adj)).astype(np.int64)
+    n_undirected_edges = edge_index.shape[1] // 2
+    isolated = int((adj.sum(axis=1) == 0).sum())
+    print(
+        f"graph: {N} nodes, {n_undirected_edges} undirected edges "
+        f"(+{n_transfer_edges} transfer hub edges), {isolated} isolated stations"
+    )
+    np.savez_compressed(
+        out / "graph.npz",
+        adj=adj,
+        directed_adj=directed_adj,
+        edge_counts=edge_counts,
+        edge_index=edge_index,
+        stations=stations,
+    )
 
     mask = count > 0
     delay = np.where(mask, delay_sum / np.maximum(count, 1), 0.0).astype(np.float32)

@@ -11,6 +11,7 @@ import argparse
 import pickle
 import os
 import datetime
+import numpy as np
 
 # ------------------------------------------------------------------
 
@@ -177,9 +178,9 @@ def add_all_arguments(parser):
     parser.add_argument('--years_val', type=str, default=['2024'], help='years for validation')
     parser.add_argument('--years_test', type=str, default=['2021', '2022', '2023', '2024'], help='years for testing')
 
-    parser.add_argument('--delta_t', type=int, default=4,
+    parser.add_argument('--delta_t', type=int, default=8,
                         help='number of days in the hindcast for the initial condition')
-    parser.add_argument('--delta_t_f', type=int, default=7, help='lead time')
+    parser.add_argument('--delta_t_f', type=int, default=14, help='lead time')
     parser.add_argument('--is_hres_forecast', type=bool, default=True,
                         help='whether to use ECMWF-HRES forecast otherwise ERA5 reanalysis will be used as forecast')
 
@@ -611,5 +612,3 @@ def print_options(config, parser):
 if __name__ == '__main__':
 
     config = read_arguments(train=True, print=True, save=False)
-
-

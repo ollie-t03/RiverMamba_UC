@@ -24,7 +24,7 @@ def test_pipeline():
     # 1. Test Dataset Loader
     print("Testing SubwayDelayDataset...")
     dataset = SubwayDelayDataset(
-        processed_dir=config.dir_log,  # or your actual processed data dir
+        processed_dir=config.dir_log,  
         years=config.years_val,
         n_points=config.n_points
     )

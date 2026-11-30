@@ -175,7 +175,7 @@ def train():
     # Dataloaders
     log_string(logger, "loading training and validation datasets ...")
     train_dataset = SubwayDelayDataset(
-        tensors_dir='tensors_out',
+        tensors_dir=config.tensors_dir,
         split='train',
         delta_t=config.delta_t,
         delta_t_f=config.delta_t_f,
@@ -183,7 +183,7 @@ def train():
         graph_order=config.graph_vertex_order
     )
     val_dataset = SubwayDelayDataset(
-        tensors_dir='tensors_out',
+        tensors_dir=config.tensors_dir,
         split='val',
         delta_t=config.delta_t,
         delta_t_f=config.delta_t_f,

@@ -15,12 +15,8 @@ from torch.utils.data import Dataset
 
 
 class SubwayDelayDataset(Dataset):
-    """
-    PyTorch Dataset loading pre-aggregated tensors.npz and chronological splits.
-    Constructs spatio-temporal tensors [T, P, V] by slicing valid time bins.
-    """
     def __init__(self, tensors_dir='tensors_out', split='train', delta_t=4, delta_t_f=7,
-                 n_points=472, graph_order='dfs', nan_fill=0.0):
+                 n_points=None, graph_order='dfs', nan_fill=0.0):
         super().__init__()
         self.tensors_dir = Path(tensors_dir)
         self.split = split
@@ -36,63 +32,64 @@ class SubwayDelayDataset(Dataset):
         if not self.tensors_dir.exists():
             raise FileNotFoundError(f"Directory {self.tensors_dir} missing. Run build_tensors.py first.")
 
-        # Load chronological splits
         with open(self.tensors_dir / 'splits.json', 'r') as f:
             self.splits_info = json.load(f)
 
-        # Load aggregated metrics: shape [Total_Time_Bins, Total_Stations]
         npz = np.load(self.tensors_dir / 'tensors.npz')
+        self.stations = npz['stations']
+        actual_n = int(len(self.stations))
+
+        if self.n_points is None:
+            self.n_points = actual_n
+        elif self.n_points != actual_n:
+            raise ValueError(
+                f"Station count mismatch: tensors.npz has {actual_n} stations, "
+                f"but config.n_points={self.n_points}."
+            )
+
         self.delay = np_to_tensor(npz['delay'], self.nan_fill)
         self.mask = torch.tensor(npz['mask'], dtype=torch.float32)
+
+        self.vertex_order = get_graph_vertex_order(
+            method=self.graph_order,
+            num_nodes=self.n_points,
+            graph_path=self.tensors_dir / 'graph.npz',
+        )
 
         self.bins_per_day = self.splits_info['bins_per_day']
         valid_days = self.splits_info['day_index_from_t0'].get(self.split, [])
 
-        if not valid_days:
-            print(f"Warning: No valid days found in splits.json for split '{self.split}'.")
-
-        # Map out valid starting indices for sequence slicing
         self.valid_start_indices = []
         seq_len = self.delta_t + self.delta_t_f
-
         for day in valid_days:
             day_start_bin = day * self.bins_per_day
-            # Ensure the full sequence (hist + forecast) fits within the boundaries of the day
             for b in range(day_start_bin, day_start_bin + self.bins_per_day - seq_len + 1):
                 self.valid_start_indices.append(b)
-
-    def __len__(self):
-        return len(self.valid_start_indices)
 
     def __getitem__(self, idx):
         start_idx = self.valid_start_indices[idx]
         end_idx_hist = start_idx + self.delta_t
         end_idx_target = end_idx_hist + self.delta_t_f
 
-        # x_dynamic features: [T, P, V_dyn] where V_dyn=2 (delay_s and observation_mask)
-        hist_delay = self.delay[start_idx:end_idx_hist, :self.n_points]
-        hist_mask = self.mask[start_idx:end_idx_hist, :self.n_points]
+        # Full station axis [T, N] -> [T, N, 2]
+        hist_delay = self.delay[start_idx:end_idx_hist]
+        hist_mask = self.mask[start_idx:end_idx_hist]
         x_dynamic = torch.stack([hist_delay, hist_mask], dim=-1)
 
-        # x_static placeholder (Requires MTA data merge if static variables are used)
         V_stat = 5
         x_static = torch.zeros((self.n_points, V_stat), dtype=torch.float32)
 
-        # Graph vertex order [P]
-        graph_vertex_order = torch.arange(self.n_points, dtype=torch.long)
-
-        # y_target future delays: [P, delta_t_f]
-        target_delay = self.delay[end_idx_hist:end_idx_target, :self.n_points]
-        y_target = target_delay.transpose(0, 1)
+        # Full forecast horizon [delta_t_f, N] -> [N, delta_t_f]
+        y_target = self.delay[end_idx_hist:end_idx_target].transpose(0, 1)
+        y_mask = self.mask[end_idx_hist:end_idx_target].transpose(0, 1)
 
         return {
             'x_dynamic': x_dynamic,
             'x_static': x_static,
-            'graph_vertex_order': graph_vertex_order,
-            'y_target': y_target
+            'graph_vertex_order': self.vertex_order,
+            'y_target': y_target,
+            'y_mask': y_mask,
         }
-
-
 def np_to_tensor(arr, nan_fill):
     arr = np.nan_to_num(arr, nan=nan_fill)
     return torch.tensor(arr, dtype=torch.float32)
