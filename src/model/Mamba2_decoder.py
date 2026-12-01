@@ -466,6 +466,7 @@ class Mamba2(nn.Module):
     def __init__(self,
                  in_features=256,
                  in_static=10,
+                 in_sched=0,
                  delta_t_f=7,
                  curve_order='spatial',
                  bi_ssm=True,
@@ -499,6 +500,7 @@ class Mamba2(nn.Module):
 
         self.in_features = in_features
         self.in_static = in_static
+        self.in_sched = in_sched
         self.delta_t_f = delta_t_f
 
         self.curve_order = curve_order
@@ -548,12 +550,16 @@ class Mamba2(nn.Module):
         dpr = [x.item() for x in torch.linspace(0, self.drop_path_rate, sum(self.depths))]
 
         self.layers = nn.ModuleList()
+        self.sched_projs = nn.ModuleList()
 
         for i_layer in range(self.num_layers):
+            in_dim_layer = self.embed_dim[i_layer - 1] if i_layer != 0 else in_features
+            if self.in_sched > 0:
+                self.sched_projs.append(nn.Linear(self.in_sched, in_dim_layer))
 
             layer = BasicLayer(
                 in_features=self.in_features,
-                in_dim=self.embed_dim[i_layer - 1] if i_layer != 0 else in_features,
+                in_dim=in_dim_layer,
                 dim=self.embed_dim[i_layer],
                 dim_static=self.in_static,
                 depth=self.depths[i_layer],
@@ -617,20 +623,23 @@ class Mamba2(nn.Module):
                 layer.blocks[block].loan2.init_weights()
 
 
-    def forward(self, x, x_static, graph_vertex_order):
+    def forward(self, x, x_static, graph_vertex_order, x_sched=None):
         """
             Forward function
             Args:
                 x (torch.tensor): input encoded features [B, 1, P, K]
                 x_static (torch.tensor): input static variables [B, P, V]
                 graph_vertex_order (torch.tensor): input topological order [B, P]
+                x_sched (torch.tensor, optional): future GTFS schedule features [B, delta_t_f, P, in_sched]
             Returns:
-                x_heads (torch.tensor): output features [B, 1, P, K] x lead time
+                x_heads (list[torch.tensor]): output features [B, 1, P, K] x lead time
         """
         x_static = x_static[:, None, :, :]
         x_heads = []
 
         for t in range(self.delta_t_f):
+            if x_sched is not None and self.in_sched > 0:
+                x = x + self.sched_projs[t](x_sched[:, t:t + 1, :, :])
             x = self.layers[t](x, x_static, graph_vertex_order)
             x_heads.append(x)
 

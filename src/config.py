@@ -32,10 +32,12 @@ def add_all_arguments(parser):
     parser.add_argument('--head', type=str, default='MLP', help='name of the regression head model')
 
     # --- input dimensions --- #
-    parser.add_argument('--in_dynamic', type=int, default=2,
-                        help='number of dynamic input channels (delay, observation mask)')
-    parser.add_argument('--in_static', type=int, default=5,
-                        help='number of static station features')
+    parser.add_argument('--in_dynamic', type=int, default=5,
+                        help='number of dynamic input channels (active_mask, min_since_arr, active_delay, sin_tod, cos_tod)')
+    parser.add_argument('--in_static', type=int, default=None,
+                        help='number of static node features (auto-detected from tensors.npz if None)')
+    parser.add_argument('--in_sched', type=int, default=3,
+                        help='number of decoder schedule channels (sched_arrival_mask, sin_tod, cos_tod)')
 
     # --- encoder --- #
     parser.add_argument('--en_embed_dim', type=int, nargs='+', default=[192, 192, 192],
@@ -76,7 +78,7 @@ def add_all_arguments(parser):
                         help='whether to use normalization at the end of SSM')
     parser.add_argument('--en_bi_ssm', type=str2bool, default=True, help='whether to use bidirectional SSM')
     parser.add_argument('--en_ngroups', type=int, default=1, help='number of groups in each encoder layer')
-    parser.add_argument('--en_headdim', type=int, default=64, help='head dimension in each encoder layer')
+    parser.add_argument('--en_headdim', type=int, default=24, help='head dimension in each encoder layer (nheads=dim/headdim should be a multiple of 8 for causal_conv1d)')
     parser.add_argument('--en_chunk_size', type=int, default=256, help='chunk size')
 
     # --- decoder --- #
@@ -118,7 +120,7 @@ def add_all_arguments(parser):
                         help='whether to use normalization at the end of SSM')
     parser.add_argument('--de_bi_ssm', type=str2bool, default=True, help='whether to use bidirectional SSM')
     parser.add_argument('--de_ngroups', type=int, default=1, help='number of groups in each decoder layer')
-    parser.add_argument('--de_headdim', type=int, default=16, help='head dimension in each decoder layer')
+    parser.add_argument('--de_headdim', type=int, default=24, help='head dimension in each decoder layer (nheads=dim/headdim should be a multiple of 8 for causal_conv1d)')
     parser.add_argument('--de_chunk_size', type=int, default=256, help='chunk size')
 
     # --- regression head --- #
@@ -145,8 +147,8 @@ def add_all_arguments(parser):
                         help='number of future time bins to forecast')
     parser.add_argument('--n_points', type=int, default=None,
                         help='number of subway stations (auto-detected from tensors.npz if None)')
-    parser.add_argument('--graph_vertex_order', type=str, default='dfs',
-                        choices=['dfs', 'bfs', 'shortest_path', 'identity'],
+    parser.add_argument('--graph_vertex_order', type=str, default='route_chain',
+                        choices=['route_chain', 'dfs', 'bfs', 'shortest_path', 'identity'],
                         help='graph serialization traversal order')
     parser.add_argument('--nan_fill', type=float, default=0.0, help='value used to fill NaNs')
     parser.add_argument('--is_norm', type=str2bool, default=False, help='whether to normalize delay values')
@@ -187,24 +189,33 @@ def read_arguments(train=True, print=True, save=True):
     config = parser.parse_args()
     config.phase = 'train' if train else 'test'
 
-    # Auto-detect station count N from tensors.npz['stations'] if not explicitly overridden
-    if config.n_points is None:
-        npz_path = os.path.join(config.tensors_dir, 'tensors.npz')
-        if os.path.exists(npz_path):
-            with np.load(npz_path) as npz:
-                config.n_points = int(len(npz['stations']))
-        else:
+    # Auto-detect node count N and static feature dim from tensors.npz if not explicitly overridden
+    npz_path = os.path.join(config.tensors_dir, 'tensors.npz')
+    if os.path.exists(npz_path):
+        with np.load(npz_path, allow_pickle=True) as npz:
+            if config.n_points is None:
+                nodes_arr = npz['nodes'] if 'nodes' in npz else npz['stations']
+                config.n_points = int(len(nodes_arr))
+            if config.in_static is None:
+                config.in_static = int(npz['x_static'].shape[1]) if 'x_static' in npz else 8
+    else:
+        if config.n_points is None:
             config.n_points = 472
+        if config.in_static is None:
+            config.in_static = 8
+
+    # Pad spatial grouping_size to a multiple of 8 for causal_conv1d channel-last stride alignment
+    pad_n = ((config.n_points + 7) // 8) * 8
 
     if config.en_grouping_size is None:
         config.en_grouping_size = [
-            (config.delta_t, config.n_points),
-            (max(1, config.delta_t // 2), config.n_points),
-            (1, config.n_points),
+            (config.delta_t, pad_n),
+            (max(1, config.delta_t // 2), pad_n),
+            (1, pad_n),
         ]
 
     if config.de_grouping_size is None:
-        config.de_grouping_size = [(1, config.n_points)]
+        config.de_grouping_size = [(1, pad_n)]
 
     if config.head_out_dim is None:
         config.head_out_dim = config.delta_t_f

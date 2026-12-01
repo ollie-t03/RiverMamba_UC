@@ -3,5 +3,6 @@
 log/
 __pycache__/
 .vscode/
-src/gtfs_archives/
+src/gtfs_archive/
 src/processed
+src/tensors_out/

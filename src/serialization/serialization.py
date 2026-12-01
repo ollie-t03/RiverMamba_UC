@@ -87,19 +87,35 @@ def _shortest_path_greedy_order(adj: np.ndarray) -> list[int]:
     return order
 
 
+def _route_chain_order(graph_npz) -> list[int]:
+    """
+    Order (station, route_id, direction_id) nodes sequentially along each
+    directed subway line (route_id, direction_id, route_pos) so Mamba scans
+    directly along train trajectories.
+    """
+    routes = graph_npz["node_route"]
+    dirs = graph_npz["node_direction"]
+    pos = graph_npz["route_pos"]
+    keys = [(str(r), str(d), float(p), i) for i, (r, d, p) in enumerate(zip(routes, dirs, pos))]
+    keys.sort()
+    return [k[3] for k in keys]
+
+
 def get_graph_vertex_order(
-    method: str = "dfs",
+    method: str = "route_chain",
     num_nodes: int = 472,
     graph_path: str | Path = "tensors_out/graph.npz",
     adj: np.ndarray | None = None,
 ) -> torch.Tensor:
+    graph_npz = None
     if adj is None:
         gpath = Path(graph_path)
         if not gpath.exists():
             raise FileNotFoundError(
                 f"Graph file {gpath} not found. Run build_tensors.py first."
             )
-        adj = np.load(gpath)["adj"]
+        graph_npz = np.load(gpath, allow_pickle=True)
+        adj = graph_npz["adj"]
 
     if adj.shape[0] != num_nodes:
         raise ValueError(
@@ -108,7 +124,12 @@ def get_graph_vertex_order(
         )
 
     method = method.lower()
-    if method == "dfs":
+    if method == "route_chain":
+        if graph_npz is not None and "node_route" in graph_npz and "route_pos" in graph_npz:
+            order = _route_chain_order(graph_npz)
+        else:
+            order = _dfs_order(adj)
+    elif method == "dfs":
         order = _dfs_order(adj)
     elif method == "bfs":
         order = _bfs_order(adj)

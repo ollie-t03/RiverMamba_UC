@@ -1,21 +1,24 @@
 # ------------------------------------------------------------------
 """
 Main script for training and validating SubMamba (Adapted from RiverMamba)
+Uses live-train encoder inputs, GTFS static schedule decoder conditioning,
+and masked MSE loss evaluated strictly on scheduled arrival nodes.
 """
 # ------------------------------------------------------------------
 
 import os
-import torch
+
 import numpy as np
-from tqdm import tqdm
+import torch
 from torch import autocast
 from torch.utils.tensorboard import SummaryWriter
+from tqdm import tqdm
 
 # SubMamba Modules
 import config as config_file
 from dataset.dataset import SubwayDelayDataset
-from model.Mamba2_encoder import Mamba2 as EncoderMamba2
 from model.Mamba2_decoder import Mamba2 as DecoderMamba2
+from model.Mamba2_encoder import Mamba2 as EncoderMamba2
 from model.MLP_head import MLP as RegressionHead
 
 np.set_printoptions(suppress=True)
@@ -32,15 +35,28 @@ class Model(torch.nn.Module):
             embed_dynamic=config.en_embed_dim[0],
             embed_dim=config.en_embed_dim,
             depths=config.en_depths,
-            grouping_size=config.en_grouping_size
+            grouping_size=config.en_grouping_size,
+            d_state=config.en_d_state,
+            d_conv=config.en_d_conv,
+            expand=config.en_expand,
+            ngroups=[config.en_ngroups] * len(config.en_embed_dim),
+            headdim=[config.en_headdim] * len(config.en_embed_dim),
+            chunk_size=[config.en_chunk_size] * len(config.en_embed_dim),
         )
         self.decoder = DecoderMamba2(
             in_features=config.en_embed_dim[-1],
             in_static=config.in_static,
+            in_sched=config.in_sched,
             delta_t_f=config.delta_t_f,
             embed_dim=config.de_embed_dim,
             depths=config.de_depths,
-            grouping_size=config.de_grouping_size
+            grouping_size=config.de_grouping_size,
+            d_state=config.de_d_state,
+            d_conv=config.de_d_conv,
+            expand=config.de_expand,
+            ngroups=[config.de_ngroups],
+            headdim=[config.de_headdim],
+            chunk_size=[config.de_chunk_size],
         )
         self.head = RegressionHead(
             embed_dim=config.de_embed_dim[-1],
@@ -48,17 +64,16 @@ class Model(torch.nn.Module):
             hidden_dim=config.head_hidden_dim,
             out_dim=config.delta_t_f
         )
-        self.criterion = torch.nn.MSELoss()
 
-    def forward(self, x_dynamic, x_static, graph_order, y_target=None):
-        # 1. Encode: [B, T, P, 192]
+    def forward(self, x_dynamic, x_static, x_sched, graph_order, y_target=None, y_mask=None):
+        # 1. Encode live train state: [B, T, P, K]
         enc_out = self.encoder(x_dynamic, x_static, graph_order)
 
         # 2. Slice last timestep to match DecoderMamba2's expected [B, 1, P, K] input
         enc_last = enc_out[:, -1:, :, :]
 
-        # 3. Decode: returns list of delta_t_f tensors, each [B, 1, P, 192]
-        x_future = self.decoder(enc_last, x_static, graph_order)
+        # 3. Decode conditioned on future GTFS scheduled arrivals: list of delta_t_f tensors [B, 1, P, K]
+        x_future = self.decoder(enc_last, x_static, graph_order, x_sched=x_sched)
 
         # 4. Predict lead time sequence
         pred = self.head(enc_last, x_future)  # [B, 1, P, delta_t_f]
@@ -66,7 +81,12 @@ class Model(torch.nn.Module):
 
         loss = None
         if y_target is not None:
-            loss = self.criterion(pred, y_target)
+            sq_err = (pred - y_target) ** 2
+            if y_mask is not None:
+                denom = y_mask.sum().clamp_min(1.0)
+                loss = (sq_err * y_mask).sum() / denom
+            else:
+                loss = sq_err.mean()
 
         return pred, loss
 
@@ -98,57 +118,62 @@ def save_checkpoint(state, filepath):
 
 def compute_val_baselines(train_dataloader, val_dataloader):
     """
-    Computes exact element-wise MSE, RMSE, and ME (pred - target) on the validation
-    tensors for three baselines so they are directly comparable to model validation metrics:
-      1. zero         : predicts 0.0 everywhere
-      2. persistence  : repeats the last historical bin delay (x_dynamic[:, -1, :, 0])
-      3. station_mean : predicts each station's mean delay from the training split
+    Computes exact masked MSE, RMSE, and MAE on validation scheduled-arrival cells (y_mask == 1)
+    for three baselines so they are directly comparable to masked model validation metrics:
+      1. zero        : predicts 0.0 everywhere
+      2. persistence : repeats the last active train delay at each node (x_dynamic[:, -1, :, 2])
+      3. node_mean   : predicts each (station, route, dir) node's masked mean delay from train
     """
-    # 1. Compute per-station mean target delay from training set
     train_sum = None
-    train_count = 0
+    train_cnt = None
     for data_i in train_dataloader:
         y = data_i['y_target'].double()  # [B, P, delta_t_f]
+        m = data_i['y_mask'].double()    # [B, P, delta_t_f]
         if train_sum is None:
             train_sum = torch.zeros(y.shape[1], dtype=torch.float64)
-        train_sum += y.sum(dim=(0, 2))
-        train_count += y.shape[0] * y.shape[2]
+            train_cnt = torch.zeros(y.shape[1], dtype=torch.float64)
+        train_sum += (y * m).sum(dim=(0, 2))
+        train_cnt += m.sum(dim=(0, 2))
 
-    station_mean = (train_sum / max(1, train_count)).float() if train_sum is not None else torch.zeros(1)
+    if train_sum is not None:
+        global_mean = float(train_sum.sum().item() / max(1.0, train_cnt.sum().item()))
+        node_mean = torch.where(train_cnt > 0, train_sum / train_cnt.clamp_min(1.0), torch.tensor(global_mean)).float()
+    else:
+        node_mean = torch.zeros(1)
 
-    # 2. Evaluate baselines across validation set
     stats = {
-        'zero': {'se': 0.0, 'err': 0.0},
-        'persistence': {'se': 0.0, 'err': 0.0},
-        'station_mean': {'se': 0.0, 'err': 0.0},
+        'zero': {'se': 0.0, 'ae': 0.0},
+        'persistence': {'se': 0.0, 'ae': 0.0},
+        'node_mean': {'se': 0.0, 'ae': 0.0},
     }
-    total_elems = 0
+    total_obs = 0.0
 
     for data_i in val_dataloader:
-        target = data_i['y_target'].double()                  # [B, P, delta_t_f]
-        last_delay = data_i['x_dynamic'][:, -1, :, 0].double()  # [B, P]
+        target = data_i['y_target'].double()                     # [B, P, delta_t_f]
+        mask = data_i['y_mask'].double()                         # [B, P, delta_t_f]
+        last_delay = data_i['x_dynamic'][:, -1, :, 2].double()   # [B, P] (active_delay channel)
 
         preds = {
             'zero': torch.zeros_like(target),
             'persistence': last_delay.unsqueeze(-1).expand_as(target),
-            'station_mean': station_mean.double().view(1, -1, 1).expand_as(target),
+            'node_mean': node_mean.double().view(1, -1, 1).expand_as(target),
         }
 
         for name, pred in preds.items():
-            diff = pred - target
+            diff = (pred - target) * mask
             stats[name]['se'] += (diff ** 2).sum().item()
-            stats[name]['err'] += diff.sum().item()
+            stats[name]['ae'] += diff.abs().sum().item()
 
-        total_elems += target.numel()
+        total_obs += mask.sum().item()
 
-    denom = max(1, total_elems)
+    denom = max(1.0, total_obs)
     results = {}
     for name, s in stats.items():
         mse = s['se'] / denom
         results[name] = {
             'mse': mse,
             'rmse': float(np.sqrt(mse)),
-            'mae': float(np.abs(s['err']) / denom),
+            'mae': float(s['ae'] / denom),
         }
     return results
 
@@ -157,7 +182,7 @@ def print_baselines(logger, baselines):
     for name, m in baselines.items():
         log_string(
             logger,
-            f'Baseline [{name:<12}] MSE: {m["mse"]:.6f} | RMSE: {m["rmse"]:.2f}s | MAE: {m["mae"]:+.2f}s'
+            f'Baseline [{name:<12}] MSE: {m["mse"]:.2f} | RMSE: {m["rmse"]:.2f}s | MAE: {m["mae"]:.2f}s'
         )
 
 
@@ -196,21 +221,22 @@ def train():
         batch_size=config.batch_size_train,
         shuffle=True,
         pin_memory=config.pin_memory,
-        num_workers=0
+        num_workers=config.n_workers_train
     )
     val_dataloader = torch.utils.data.DataLoader(
         val_dataset,
         batch_size=config.batch_size_val,
         shuffle=False,
         pin_memory=config.pin_memory,
-        num_workers=0
+        num_workers=config.n_workers_val
     )
 
+    log_string(logger, f"# nodes (station, route, dir): {config.n_points} | static features: {config.in_static}")
     log_string(logger, f"# training samples  : {len(train_dataset)}")
     log_string(logger, f"# validation samples: {len(val_dataset)}")
 
-    # Compute validation baselines before starting training
-    log_string(logger, "\ncomputing validation baselines ...")
+    # Compute masked validation baselines before starting training
+    log_string(logger, "\ncomputing masked validation baselines ...")
     val_baselines = compute_val_baselines(train_dataloader, val_dataloader)
     print_baselines(logger, val_baselines)
 
@@ -225,9 +251,10 @@ def train():
     optimizer = get_optimizer(model, config)
     lr_scheduler = get_learning_scheduler(optimizer, config)
 
-    scaler = torch.amp.GradScaler('cuda', enabled=(device.type == 'cuda'))
+    use_bf16 = device.type == 'cuda' and torch.cuda.get_device_capability(device)[0] >= 8
+    amp_dtype = torch.bfloat16 if use_bf16 else (torch.float16 if device.type == 'cuda' else torch.float32)
+    scaler = torch.amp.GradScaler('cuda', enabled=(device.type == 'cuda' and amp_dtype == torch.float16))
     max_norm = config.max_norm
-    amp_dtype = torch.bfloat16 if device.type == 'cuda' else torch.float32
 
     best_loss_val = float('inf')
 
@@ -239,20 +266,23 @@ def train():
         # --- Training ---
         model.train()
         se_train = 0.0
-        err_train = 0.0
-        elems_train = 0
+        ae_train = 0.0
+        obs_train = 0.0
 
         pbar_train = tqdm(enumerate(train_dataloader), total=len(train_dataloader), smoothing=0.9, postfix="  training")
         for i, data_i in pbar_train:
             optimizer.zero_grad(set_to_none=True)
             target = data_i['y_target'].to(device)
+            mask = data_i['y_mask'].to(device)
 
             with autocast(device_type=device.type, dtype=amp_dtype):
                 pred, loss = model(
                     data_i['x_dynamic'].to(device),
                     data_i['x_static'].to(device),
+                    data_i['x_sched'].to(device),
                     data_i['graph_vertex_order'].to(device).long(),
-                    target
+                    target,
+                    mask,
                 )
                 loss = torch.nan_to_num(loss)
 
@@ -262,62 +292,68 @@ def train():
             scaler.step(optimizer)
             scaler.update()
 
-            diff = torch.nan_to_num(pred.detach().double() - target.double())
+            m_d = mask.detach().double()
+            diff = torch.nan_to_num(pred.detach().double() - target.double()) * m_d
+            n_obs = m_d.sum().item()
             se_train += (diff ** 2).sum().item()
-            err_train += diff.sum().item()
-            elems_train += target.numel()
-            abs_diff = torch.abs(diff)
-            batch_me = abs_diff.mean().item()
-            pbar_train.set_description(f'train loss {loss.item():.4f} | MSE {batch_me:+.2f}s', refresh=True)
+            ae_train += diff.abs().sum().item()
+            obs_train += n_obs
+            batch_mae = diff.abs().sum().item() / max(1.0, n_obs)
+            pbar_train.set_description(f'train loss {loss.item():.2f} | MAE {batch_mae:.2f}s', refresh=True)
 
         lr_scheduler.step()
-        denom_train = max(1, elems_train)
+        denom_train = max(1.0, obs_train)
         mean_loss_train = se_train / denom_train
-        mean_me_train = err_train / denom_train
+        mean_mae_train = ae_train / denom_train
         log_string(
             logger,
-            f'Training   mean MSE: {mean_loss_train:.6f} | RMSE: {np.sqrt(mean_loss_train):.2f}s | ME: {mean_me_train:+.2f}s'
+            f'Training   masked MSE: {mean_loss_train:.2f} | RMSE: {np.sqrt(mean_loss_train):.2f}s | MAE: {mean_mae_train:.2f}s'
         )
 
         # --- Validation ---
         model.eval()
         se_val = 0.0
-        err_val = 0.0
-        elems_val = 0
+        ae_val = 0.0
+        obs_val = 0.0
 
         with torch.no_grad():
             pbar_val = tqdm(enumerate(val_dataloader), total=len(val_dataloader), smoothing=0.9, postfix="  validation")
             for i, data_i in pbar_val:
                 target = data_i['y_target'].to(device)
+                mask = data_i['y_mask'].to(device)
 
                 with autocast(device_type=device.type, dtype=amp_dtype):
                     pred, loss = model(
                         data_i['x_dynamic'].to(device),
                         data_i['x_static'].to(device),
+                        data_i['x_sched'].to(device),
                         data_i['graph_vertex_order'].to(device).long(),
-                        target
+                        target,
+                        mask,
                     )
                     loss = torch.nan_to_num(loss)
 
-                diff = torch.nan_to_num(pred.double() - target.double())
+                m_d = mask.double()
+                diff = torch.nan_to_num(pred.double() - target.double()) * m_d
+                n_obs = m_d.sum().item()
                 se_val += (diff ** 2).sum().item()
-                err_val += diff.sum().item()
-                elems_val += target.numel()
+                ae_val += diff.abs().sum().item()
+                obs_val += n_obs
 
-                batch_me = diff.mean().item()
-                pbar_val.set_description(f'val loss {loss.item():.4f} | ME {batch_me:+.2f}s', refresh=True)
+                batch_mae = diff.abs().sum().item() / max(1.0, n_obs)
+                pbar_val.set_description(f'val loss {loss.item():.2f} | MAE {batch_mae:.2f}s', refresh=True)
 
-        denom_val = max(1, elems_val)
+        denom_val = max(1.0, obs_val)
         mean_loss_val = se_val / denom_val
-        mean_me_val = np.abs(err_val) / denom_val
+        mean_mae_val = ae_val / denom_val
         log_string(
             logger,
-            f'Validation mean MSE: {mean_loss_val:.6f} | RMSE: {np.sqrt(mean_loss_val):.2f}s | MAE: {mean_me_val:+.2f}s'
+            f'Validation masked MSE: {mean_loss_val:.2f} | RMSE: {np.sqrt(mean_loss_val):.2f}s | MAE: {mean_mae_val:.2f}s'
         )
         print_baselines(logger, val_baselines)
 
         writer.add_scalars("Loss/MSE", {'train': mean_loss_train, 'val': mean_loss_val}, epoch + 1)
-        writer.add_scalars("Error/MAE", {'train': mean_me_train, 'val': mean_me_val}, epoch + 1)
+        writer.add_scalars("Error/MAE", {'train': mean_mae_train, 'val': mean_mae_val}, epoch + 1)
         writer.add_scalar("LR", optimizer.param_groups[0]['lr'], epoch + 1)
 
         # --- Save Checkpoints ---
@@ -327,9 +363,9 @@ def train():
             'optimizer_state_dict': optimizer.state_dict(),
             'scheduler_state_dict': lr_scheduler.state_dict(),
             'train_loss': mean_loss_train,
-            'train_me': mean_me_train,
+            'train_mae': mean_mae_train,
             'val_loss': mean_loss_val,
-            'val_me': mean_me_val,
+            'val_mae': mean_mae_val,
             'best_val_loss': min(best_loss_val, mean_loss_val),
             'val_baselines': val_baselines,
         }
@@ -341,7 +377,7 @@ def train():
             save_checkpoint(checkpoint_state, os.path.join(exp_dir, 'best_model.pth'))
             log_string(
                 logger,
-                f'--> Saved new best model (val MSE: {best_loss_val:.6f} | RMSE: {np.sqrt(best_loss_val):.2f}s | MAE: {mean_me_val:+.2f}s)'
+                f'--> Saved new best model (val MSE: {best_loss_val:.2f} | RMSE: {np.sqrt(best_loss_val):.2f}s | MAE: {mean_mae_val:.2f}s)'
             )
 
         log_string(logger, '')
