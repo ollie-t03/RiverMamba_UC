@@ -13,6 +13,8 @@ import numpy as np
 from pathlib import Path
 from torch.utils.data import Dataset
 
+from serialization.serialization import get_graph_vertex_order
+
 
 class SubwayDelayDataset(Dataset):
     def __init__(self, tensors_dir='tensors_out', split='train', delta_t=4, delta_t_f=7,
@@ -50,11 +52,14 @@ class SubwayDelayDataset(Dataset):
         self.delay = np_to_tensor(npz['delay'], self.nan_fill)
         self.mask = torch.tensor(npz['mask'], dtype=torch.float32)
 
-        self.vertex_order = get_graph_vertex_order(
-            method=self.graph_order,
-            num_nodes=self.n_points,
-            graph_path=self.tensors_dir / 'graph.npz',
-        )
+        vertex_order = torch.as_tensor(
+        get_graph_vertex_order(method=self.graph_order, num_nodes=self.n_points),
+             dtype=torch.long,
+            )
+        if vertex_order.ndim == 2:
+            # If multiple curve orders (K, P) are returned, select one; if (1, P), squeeze it
+            vertex_order = vertex_order[0]
+        self.vertex_order = vertex_order  # shape: (P,)
 
         self.bins_per_day = self.splits_info['bins_per_day']
         valid_days = self.splits_info['day_index_from_t0'].get(self.split, [])
@@ -65,7 +70,8 @@ class SubwayDelayDataset(Dataset):
             day_start_bin = day * self.bins_per_day
             for b in range(day_start_bin, day_start_bin + self.bins_per_day - seq_len + 1):
                 self.valid_start_indices.append(b)
-
+    def __len__(self):
+        return len(self.valid_start_indices)
     def __getitem__(self, idx):
         start_idx = self.valid_start_indices[idx]
         end_idx_hist = start_idx + self.delta_t

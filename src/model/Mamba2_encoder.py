@@ -108,26 +108,34 @@ def window_reverse(windows, grouping_size, B, T, P, order='spatial_first'):
 def apply_graph_order(x, graph_vertex_order):
     """
     Applies the topological graph vertex ordering for serialization.
-    B, T, P, C = x.shape
-    B, P = graph_vertex_order.shape
+    x: (B, T, P, C)
+    graph_vertex_order: (B, P)
     """
-    x_ordered = []
-    for b in range(len(graph_vertex_order)):
-        x_ordered.append(x[b, :, graph_vertex_order[b], :])
-    return torch.stack(x_ordered, dim=0)
+    if graph_vertex_order.ndim == 3 and graph_vertex_order.shape[1] == 1:
+        graph_vertex_order = graph_vertex_order.squeeze(1)
+    if graph_vertex_order.ndim != 2:
+        raise ValueError(f"Expected graph_vertex_order of shape (B, P), got {tuple(graph_vertex_order.shape)}")
+
+    B, T, P, C = x.shape
+    idx = graph_vertex_order.long()[:, None, :, None].expand(B, T, P, C)
+    return torch.gather(x, dim=2, index=idx)
 
 
 def reverse_graph_order(x, graph_vertex_order):
     """
     Reverses the topological ordering back to original graph nodes.
+    x: (B, T, P, C)
+    graph_vertex_order: (B, P)
     """
+    if graph_vertex_order.ndim == 3 and graph_vertex_order.shape[1] == 1:
+        graph_vertex_order = graph_vertex_order.squeeze(1)
+    if graph_vertex_order.ndim != 2:
+        raise ValueError(f"Expected graph_vertex_order of shape (B, P), got {tuple(graph_vertex_order.shape)}")
+
     B, T, P, C = x.shape
-    x_reversed = torch.zeros_like(x)
-    for b in range(B):
-        # Create inverse permutation indices
-        inv_order = torch.argsort(graph_vertex_order[b])
-        x_reversed[b] = x[b, :, inv_order, :]
-    return x_reversed
+    inv_order = torch.argsort(graph_vertex_order.long(), dim=-1)
+    idx = inv_order[:, None, :, None].expand(B, T, P, C)
+    return torch.gather(x, dim=2, index=idx)
 
 
 class MambaBlock(nn.Module):
