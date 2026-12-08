@@ -148,7 +148,7 @@ def add_all_arguments(parser):
     parser.add_argument('--n_points', type=int, default=None,
                         help='number of subway stations (auto-detected from tensors.npz if None)')
     parser.add_argument('--graph_vertex_order', type=str, default='route_chain',
-                        choices=['route_chain', 'dfs', 'bfs', 'shortest_path', 'identity'],
+                        choices=['route_chain', 'ilp_route', 'dfs', 'bfs', 'shortest_path', 'identity', 'random'],
                         help='graph serialization traversal order')
     parser.add_argument('--nan_fill', type=float, default=0.0, help='value used to fill NaNs')
     parser.add_argument('--is_norm', type=str2bool, default=False, help='whether to normalize delay values')
