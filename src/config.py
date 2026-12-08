@@ -8,6 +8,7 @@ import argparse
 import datetime
 import os
 import pickle
+from click import parser
 import numpy as np
 
 
@@ -178,6 +179,12 @@ def add_all_arguments(parser):
     parser.add_argument('--lr_min', type=float, default=1e-5, help='minimum learning rate')
     parser.add_argument('--lr_decay_step', type=int, default=20, help='learning rate step decay')
     parser.add_argument('--lr_decay_rate', type=float, default=0.9, help='learning rate decay')
+    parser.add_argument('--gpu_resident', type=str2bool, default=False,
+                    help='keep the dataset on the GPU and skip DataLoader workers')
+    parser.add_argument('--compile_head', type=str2bool, default=False,
+                    help='torch.compile the regression head')
+    parser.add_argument('--log_every', type=int, default=50,
+                    help='steps between progress-bar syncs')
 
     return parser
 
