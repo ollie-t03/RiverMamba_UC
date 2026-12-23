@@ -491,6 +491,7 @@ class Mamba2(nn.Module):
     def __init__(self,
                  in_dynamic=4,
                  in_static=10,
+                 delta_t=4,
                  curve_order='spatial_first',
                  bi_ssm=True,
                  embed_dynamic=32,
@@ -524,6 +525,7 @@ class Mamba2(nn.Module):
 
         self.in_dynamic = in_dynamic
         self.in_static = in_static
+        self.delta_t = delta_t
 
         self.curve_order = curve_order
         self.bi_ssm = bi_ssm
@@ -596,7 +598,7 @@ class Mamba2(nn.Module):
 
         self.point_embed_dynamic = InputEmbed(in_dynamic, self.embed_dynamic)
         self.norm_input_embedding = nn.LayerNorm(self.in_channels, elementwise_affine=True)
-        self.time_pos_embed = nn.Parameter(torch.zeros(1, 4, 1, self.in_channels))
+        self.time_pos_embed = nn.Parameter(torch.zeros(1, self.delta_t, 1, self.in_channels))
 
         self.init_weights()
 

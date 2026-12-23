@@ -141,9 +141,9 @@ def add_all_arguments(parser):
     # --- dataset & graph serialization --- #
     parser.add_argument('--tensors_dir', type=str, default='./tensors_out',
                         help='directory containing tensors.npz, graph.npz, and splits.json')
-    parser.add_argument('--delta_t', type=int, default=4,
+    parser.add_argument('--delta_t', type=int, default=16,
                         help='number of historical time bins for input context')
-    parser.add_argument('--delta_t_f', type=int, default=7,
+    parser.add_argument('--delta_t_f', type=int, default=16,
                         help='number of future time bins to forecast')
     parser.add_argument('--n_points', type=int, default=None,
                         help='number of subway stations (auto-detected from tensors.npz if None)')

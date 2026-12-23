@@ -266,7 +266,6 @@ def populate_live_train_state(
     active_mask, sec_since_arr, active_delay, active_arr_sec,
 ):
     """
-    Vectorized Eulerian live-train occupancy encoding:
     At snapshot time t_snap = t0 + (b + 1) * bin_sec (end of bin b),
     a node v=(station, route, dir) is active iff a physical train has v as its
     last visited station (event_sec[i] <= t_snap < next_event_sec[i]).
@@ -476,7 +475,7 @@ def main():
     ap.add_argument("--out", default="tensors_out")
     ap.add_argument("--gtfs-dir", default="gtfs_archive",
                     help="path to static GTFS archive dir (coords, transfers, scheduled arrivals)")
-    ap.add_argument("--bin-min", type=int, default=2)
+    ap.add_argument("--bin-min", type=int, default=1)
     ap.add_argument("--hist-bin-min", type=int, default=30, help="time-of-day slot for the historical baseline")
     ap.add_argument("--horizon-min", type=float, default=10)
     ap.add_argument("--lookback-min", type=float, default=30)
