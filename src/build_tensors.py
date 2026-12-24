@@ -266,7 +266,6 @@ def populate_live_train_state(
     active_mask, sec_since_arr, active_delay, active_arr_sec,
 ):
     """
-    Vectorized Eulerian live-train occupancy encoding:
     At snapshot time t_snap = t0 + (b + 1) * bin_sec (end of bin b),
     a node v=(station, route, dir) is active iff a physical train has v as its
     last visited station (event_sec[i] <= t_snap < next_event_sec[i]).

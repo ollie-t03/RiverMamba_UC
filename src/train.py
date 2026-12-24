@@ -32,6 +32,7 @@ class Model(torch.nn.Module):
         self.encoder = EncoderMamba2(
             in_dynamic=config.in_dynamic,
             in_static=config.in_static,
+            delta_t=config.delta_t,
             embed_dynamic=config.en_embed_dim[0],
             embed_dim=config.en_embed_dim,
             depths=config.en_depths,
@@ -116,10 +117,10 @@ def save_checkpoint(state, filepath):
     torch.save(state, filepath)
 
 
-def compute_val_baselines(train_dataloader, val_dataloader):
+def compute_val_baselines(train_dataloader, val_dataloader, delta_t_f):
     """
-    Computes exact masked MSE, RMSE, and MAE on validation scheduled-arrival cells (y_mask == 1)
-    for three baselines so they are directly comparable to masked model validation metrics:
+    Computes exact masked MSE, RMSE, MAE, and per-timebin MAE on validation
+    scheduled-arrival cells (y_mask == 1) for three baselines:
       1. zero        : predicts 0.0 everywhere
       2. persistence : repeats the last active train delay at each node (x_dynamic[:, -1, :, 2])
       3. node_mean   : predicts each (station, route, dir) node's masked mean delay from train
@@ -142,11 +143,12 @@ def compute_val_baselines(train_dataloader, val_dataloader):
         node_mean = torch.zeros(1)
 
     stats = {
-        'zero': {'se': 0.0, 'ae': 0.0},
-        'persistence': {'se': 0.0, 'ae': 0.0},
-        'node_mean': {'se': 0.0, 'ae': 0.0},
+        'zero': {'se': 0.0, 'ae': 0.0, 'ae_bin': np.zeros(delta_t_f, dtype=np.float64)},
+        'persistence': {'se': 0.0, 'ae': 0.0, 'ae_bin': np.zeros(delta_t_f, dtype=np.float64)},
+        'node_mean': {'se': 0.0, 'ae': 0.0, 'ae_bin': np.zeros(delta_t_f, dtype=np.float64)},
     }
     total_obs = 0.0
+    total_obs_bin = np.zeros(delta_t_f, dtype=np.float64)
 
     for data_i in val_dataloader:
         target = data_i['y_target'].double()                     # [B, P, delta_t_f]
@@ -161,12 +163,16 @@ def compute_val_baselines(train_dataloader, val_dataloader):
 
         for name, pred in preds.items():
             diff = (pred - target) * mask
+            abs_diff = diff.abs()
             stats[name]['se'] += (diff ** 2).sum().item()
-            stats[name]['ae'] += diff.abs().sum().item()
+            stats[name]['ae'] += abs_diff.sum().item()
+            stats[name]['ae_bin'] += abs_diff.sum(dim=(0, 1)).numpy()
 
         total_obs += mask.sum().item()
+        total_obs_bin += mask.sum(dim=(0, 1)).numpy()
 
     denom = max(1.0, total_obs)
+    denom_bin = np.maximum(1.0, total_obs_bin)
     results = {}
     for name, s in stats.items():
         mse = s['se'] / denom
@@ -174,16 +180,28 @@ def compute_val_baselines(train_dataloader, val_dataloader):
             'mse': mse,
             'rmse': float(np.sqrt(mse)),
             'mae': float(s['ae'] / denom),
+            'mae_per_bin': (s['ae_bin'] / denom_bin).tolist(),
         }
     return results
 
 
-def print_baselines(logger, baselines):
+def format_per_bin_mae(mae_per_bin, bin_min):
+    return " | ".join(
+        f"+{(t + 1) * bin_min}m: {mae:.2f}s" for t, mae in enumerate(mae_per_bin)
+    )
+
+
+def print_baselines(logger, baselines, bin_min=None):
     for name, m in baselines.items():
         log_string(
             logger,
             f'Baseline [{name:<12}] MSE: {m["mse"]:.2f} | RMSE: {m["rmse"]:.2f}s | MAE: {m["mae"]:.2f}s'
         )
+        if bin_min is not None and 'mae_per_bin' in m:
+            log_string(
+                logger,
+                f'  per-bin MAE          : {format_per_bin_mae(m["mae_per_bin"], bin_min)}'
+            )
 
 
 def train():
@@ -235,10 +253,12 @@ def train():
     log_string(logger, f"# training samples  : {len(train_dataset)}")
     log_string(logger, f"# validation samples: {len(val_dataset)}")
 
+    bin_min = 1440 // val_dataset.bins_per_day
+
     # Compute masked validation baselines before starting training
     log_string(logger, "\ncomputing masked validation baselines ...")
-    val_baselines = compute_val_baselines(train_dataloader, val_dataloader)
-    print_baselines(logger, val_baselines)
+    val_baselines = compute_val_baselines(train_dataloader, val_dataloader, config.delta_t_f)
+    print_baselines(logger, val_baselines, bin_min=bin_min)
 
     # Model setup
     log_string(logger, "\nloading the model ...")
@@ -315,6 +335,8 @@ def train():
         se_val = 0.0
         ae_val = 0.0
         obs_val = 0.0
+        ae_val_bin = np.zeros(config.delta_t_f, dtype=np.float64)
+        obs_val_bin = np.zeros(config.delta_t_f, dtype=np.float64)
 
         with torch.no_grad():
             pbar_val = tqdm(enumerate(val_dataloader), total=len(val_dataloader), smoothing=0.9, postfix="  validation")
@@ -335,25 +357,38 @@ def train():
 
                 m_d = mask.double()
                 diff = torch.nan_to_num(pred.double() - target.double()) * m_d
+                abs_diff = diff.abs()
                 n_obs = m_d.sum().item()
                 se_val += (diff ** 2).sum().item()
-                ae_val += diff.abs().sum().item()
+                ae_val += abs_diff.sum().item()
                 obs_val += n_obs
+                ae_val_bin += abs_diff.sum(dim=(0, 1)).cpu().numpy()
+                obs_val_bin += m_d.sum(dim=(0, 1)).cpu().numpy()
 
-                batch_mae = diff.abs().sum().item() / max(1.0, n_obs)
+                batch_mae = abs_diff.sum().item() / max(1.0, n_obs)
                 pbar_val.set_description(f'val loss {loss.item():.2f} | MAE {batch_mae:.2f}s', refresh=True)
 
         denom_val = max(1.0, obs_val)
         mean_loss_val = se_val / denom_val
         mean_mae_val = ae_val / denom_val
+        mae_val_per_bin = (ae_val_bin / np.maximum(1.0, obs_val_bin)).tolist()
         log_string(
             logger,
             f'Validation masked MSE: {mean_loss_val:.2f} | RMSE: {np.sqrt(mean_loss_val):.2f}s | MAE: {mean_mae_val:.2f}s'
         )
-        print_baselines(logger, val_baselines)
+        log_string(
+            logger,
+            f'  per-bin MAE          : {format_per_bin_mae(mae_val_per_bin, bin_min)}'
+        )
+        print_baselines(logger, val_baselines, bin_min=bin_min)
 
         writer.add_scalars("Loss/MSE", {'train': mean_loss_train, 'val': mean_loss_val}, epoch + 1)
         writer.add_scalars("Error/MAE", {'train': mean_mae_train, 'val': mean_mae_val}, epoch + 1)
+        writer.add_scalars(
+            "Error/MAE_by_horizon",
+            {f'+{(t + 1) * bin_min}m': mae for t, mae in enumerate(mae_val_per_bin)},
+            epoch + 1,
+        )
         writer.add_scalar("LR", optimizer.param_groups[0]['lr'], epoch + 1)
 
         # --- Save Checkpoints ---
@@ -366,6 +401,7 @@ def train():
             'train_mae': mean_mae_train,
             'val_loss': mean_loss_val,
             'val_mae': mean_mae_val,
+            'val_mae_per_bin': mae_val_per_bin,
             'best_val_loss': min(best_loss_val, mean_loss_val),
             'val_baselines': val_baselines,
         }
