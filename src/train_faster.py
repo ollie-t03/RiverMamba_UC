@@ -7,9 +7,11 @@ and masked MSE loss evaluated strictly on scheduled arrival nodes.
 """
 # ------------------------------------------------------------------
 
+import csv
 import hashlib
 import json
 import os
+import time
 
 import numpy as np
 import torch
@@ -130,6 +132,15 @@ def save_checkpoint(state, filepath):
     os.replace(tmp, filepath)
 
 
+def append_csv(path, rows):
+    new = not os.path.exists(path)
+    with open(path, 'a', newline='') as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0]))
+        if new:
+            w.writeheader()
+        w.writerows(rows)
+
+
 def make_loader(dataset, batch_size, shuffle, n_workers, pin_memory):
     kwargs = dict(
         batch_size=batch_size,
@@ -201,7 +212,8 @@ def compute_val_baselines(train_dataloader, val_dataloader):
     return results
 
 
-def get_val_baselines(config, train_dataset, val_dataset, train_dataloader, val_dataloader, exp_dir, logger):
+def get_val_baselines(config, train_dataset, val_dataset, train_dataloader, val_dataloader, exp_dir, logger,
+                      cache_name='val_baselines_cache.json'):
     key_src = json.dumps({
         'tensors_dir': str(config.tensors_dir),
         'delta_t': config.delta_t,
@@ -211,7 +223,7 @@ def get_val_baselines(config, train_dataset, val_dataset, train_dataloader, val_
         'n_val': len(val_dataset),
     }, sort_keys=True)
     key = hashlib.md5(key_src.encode()).hexdigest()
-    cache_path = os.path.join(exp_dir, 'val_baselines_cache.json')
+    cache_path = os.path.join(exp_dir, cache_name)
 
     if os.path.exists(cache_path):
         try:
@@ -242,12 +254,14 @@ def print_baselines(logger, baselines):
 # ------------------------------------------------------------------
 
 def run_epoch(model, loader, device, amp_dtype, scaler=None, optimizer=None, max_norm=None,
-              desc='', log_every=50):
+              desc='', log_every=50, record=None):
     """
     Runs one pass over `loader`. If `optimizer` is given, trains; otherwise evaluates.
     All metric accumulation stays on the device in fp32/fp64-free form; the host
     only syncs every `log_every` steps and once at the end.
     Returns (masked_mse, masked_mae, n_nonfinite_steps).
+    If a dict is passed as `record`, it is filled with the MSE / MAE per forecast step
+    ('horizon_mse', 'horizon_mae') and, when training, 'step_loss' and 'step_grad_norm'.
     """
     training = optimizer is not None
     model.train(training)
@@ -257,6 +271,9 @@ def run_epoch(model, loader, device, amp_dtype, scaler=None, optimizer=None, max
     ae = torch.zeros((), device=device, dtype=torch.float32)
     obs = torch.zeros((), device=device, dtype=torch.float32)
     nonfinite = torch.zeros((), device=device, dtype=torch.float32)
+
+    horizon = 0.0  # [3, delta_t_f] = squared error, absolute error, observations
+    step_loss, step_grad_norm = [], []
 
     pbar = tqdm(enumerate(loader), total=len(loader), smoothing=0.9, mininterval=1.0, postfix=f"  {desc}")
 
@@ -283,7 +300,7 @@ def run_epoch(model, loader, device, amp_dtype, scaler=None, optimizer=None, max
             if training:
                 scaler.scale(loss).backward()
                 scaler.unscale_(optimizer)
-                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm)
+                grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm)
                 scaler.step(optimizer)
                 scaler.update()
 
@@ -293,6 +310,13 @@ def run_epoch(model, loader, device, amp_dtype, scaler=None, optimizer=None, max
             se += diff.square().sum()
             ae += diff.abs().sum()
             obs += m.sum()
+            if record is not None:
+                horizon = horizon + torch.stack([
+                    diff.square().sum((0, 1)), diff.abs().sum((0, 1)), m.sum((0, 1))
+                ]).double()
+                if training:  # tensors are kept on the device and synced once at the end
+                    step_loss.append(loss.detach())
+                    step_grad_norm.append(grad_norm.detach())
 
             if (i + 1) % log_every == 0:
                 # single sync every `log_every` steps
@@ -300,14 +324,84 @@ def run_epoch(model, loader, device, amp_dtype, scaler=None, optimizer=None, max
                 run_mae = (ae / obs.clamp_min(1.0)).item()
                 pbar.set_description(f'{desc} MSE {run_mse:.2f} | MAE {run_mae:.2f}s')
 
+    if record is not None:
+        h = horizon.cpu()
+        record['horizon_mse'] = (h[0] / h[2].clamp_min(1.0)).tolist()
+        record['horizon_mae'] = (h[1] / h[2].clamp_min(1.0)).tolist()
+        if training:
+            record['step_loss'] = torch.stack(step_loss).float().cpu().tolist()
+            record['step_grad_norm'] = torch.stack(step_grad_norm).float().cpu().tolist()
+
     denom = obs.clamp_min(1.0)
     mse = (se / denom).item()
     mae = (ae / denom).item()
     return mse, mae, int(nonfinite.item())
 
 
-def train():
-    config = config_file.read_arguments(train=True, print=False, save=True)
+def build_dataset(config, split, days=None):
+    return SubwayDelayDataset(
+        tensors_dir=config.tensors_dir,
+        split=split,
+        delta_t=config.delta_t,
+        delta_t_f=config.delta_t_f,
+        n_points=config.n_points,
+        graph_order=config.graph_vertex_order,
+        days=days
+    )
+
+
+def build_train_loader(config, train_dataset, device, logger, samples_per_epoch=None):
+    """
+    Picks the fastest loader the hardware allows. Returns (make, train_dataloader), where
+    make(dataset, batch_size) builds an evaluation loader of the same kind.
+    """
+    gpu_resident = bool(getattr(config, 'gpu_resident', False))
+    fits_on_gpu = False
+    if gpu_resident and device.type == 'cuda':
+        need = train_dataset.nbytes()
+        free = torch.cuda.mem_get_info(device)[0]
+        on_gpu = train_dataset.starts.device.type == 'cuda'  # already moved by an earlier loader
+        fits_on_gpu = on_gpu or need < 0.7 * free  # leave room for the model, activations and optimizer state
+        log_string(logger, f"dataset needs {need / 1e9:.2f} GB, {free / 1e9:.2f} GB GPU memory free")
+        if not fits_on_gpu:
+            log_string(logger, "does not fit on the GPU -> using the CPU batched loader instead")
+
+    use_batched_loader = bool(getattr(config, 'batched_loader', False)) or (gpu_resident and not fits_on_gpu)
+
+    if fits_on_gpu:
+        # Whole dataset lives on the GPU; batches are built by indexing (no workers, no H2D copies)
+        def make(ds, batch_size, **kw):
+            return GPUBatchLoader(ds.to(device), batch_size, **kw)
+    elif use_batched_loader and device.type == 'cuda':
+        # Data stays in RAM; vectorised batch building in a background thread, async copy to the GPU
+        def make(ds, batch_size, **kw):
+            return PrefetchBatchLoader(ds, batch_size, device=device, **kw)
+    else:
+        if samples_per_epoch is not None:
+            raise ValueError("samples_per_epoch needs a GPU and --gpu_resident True")
+
+        def make(ds, batch_size, shuffle=False, seed=0, n_samples=None):
+            workers = config.n_workers_train if shuffle else config.n_workers_val
+            return make_loader(ds, batch_size, shuffle, workers, config.pin_memory)
+
+    train_dataloader = make(
+        train_dataset, config.batch_size_train, shuffle=True, seed=config.seed, n_samples=samples_per_epoch
+    )
+    return make, train_dataloader
+
+
+def train(config=None, train_days=None, samples_per_epoch=None, baseline_dir=None, evaluate_test=False):
+    """
+    Trains SubMamba and returns the metrics of the best validation epoch.
+    config     : parsed config; read from the command line if None
+    train_days : optional day indices (as in splits.json) to restrict the training split to
+    samples_per_epoch : optional number of random training windows per epoch (redrawn every epoch)
+    baseline_dir : where to cache the baselines (default: the run folder); share it between runs
+    evaluate_test : also evaluate the best checkpoint on the test split
+    Besides TensorBoard, the run folder gets epochs.csv (one row per epoch) and steps.csv (one per step).
+    """
+    if config is None:
+        config = config_file.read_arguments(train=True, print=False, save=True)
     logger = DummyLogger()
 
     exp_dir = os.path.join(config.dir_log, config.name)
@@ -322,58 +416,15 @@ def train():
     val_every = max(1, int(getattr(config, 'val_every_n_epochs', 1)))
     compile_head = bool(getattr(config, 'compile_head', False))
     log_every = int(getattr(config, 'log_every', 50))
-    gpu_resident = bool(getattr(config, 'gpu_resident', False))
     device = torch.device('cuda' if torch.cuda.is_available() and config.gpu_id != "-1" else 'cpu')
 
     # Dataloaders
     log_string(logger, "loading training and validation datasets ...")
-    train_dataset = SubwayDelayDataset(
-        tensors_dir=config.tensors_dir,
-        split='train',
-        delta_t=config.delta_t,
-        delta_t_f=config.delta_t_f,
-        n_points=config.n_points,
-        graph_order=config.graph_vertex_order
-    )
-    val_dataset = SubwayDelayDataset(
-        tensors_dir=config.tensors_dir,
-        split='val',
-        delta_t=config.delta_t,
-        delta_t_f=config.delta_t_f,
-        n_points=config.n_points,
-        graph_order=config.graph_vertex_order
-    )
+    train_dataset = build_dataset(config, 'train', train_days)
+    val_dataset = build_dataset(config, 'val')
 
-    fits_on_gpu = False
-    if gpu_resident and device.type == 'cuda':
-        need = train_dataset.nbytes()
-        free = torch.cuda.mem_get_info(device)[0]
-        fits_on_gpu = need < 0.7 * free  # leave room for the model, activations and optimizer state
-        log_string(logger, f"dataset needs {need / 1e9:.2f} GB, {free / 1e9:.2f} GB GPU memory free")
-        if not fits_on_gpu:
-            log_string(logger, "does not fit on the GPU -> using the CPU batched loader instead")
-
-    use_batched_loader = bool(getattr(config, 'batched_loader', False)) or (gpu_resident and not fits_on_gpu)
-
-    if fits_on_gpu:
-        # Whole dataset lives on the GPU; batches are built by indexing (no workers, no H2D copies)
-        train_dataset.to(device)
-        val_dataset.to(device)
-        train_dataloader = GPUBatchLoader(train_dataset, config.batch_size_train, shuffle=True, seed=config.seed)
-        val_dataloader = GPUBatchLoader(val_dataset, config.batch_size_val, shuffle=False)
-    elif use_batched_loader and device.type == 'cuda':
-        # Data stays in RAM; vectorised batch building in a background thread, async copy to the GPU
-        train_dataloader = PrefetchBatchLoader(
-            train_dataset, config.batch_size_train, shuffle=True, seed=config.seed, device=device
-        )
-        val_dataloader = PrefetchBatchLoader(val_dataset, config.batch_size_val, shuffle=False, device=device)
-    else:
-        train_dataloader = make_loader(
-            train_dataset, config.batch_size_train, True, config.n_workers_train, config.pin_memory
-        )
-        val_dataloader = make_loader(
-            val_dataset, config.batch_size_val, False, config.n_workers_val, config.pin_memory
-        )
+    make_eval_loader, train_dataloader = build_train_loader(config, train_dataset, device, logger, samples_per_epoch)
+    val_dataloader = make_eval_loader(val_dataset, config.batch_size_val)
 
     log_string(logger, f"# nodes (station, route, dir): {config.n_points} | static features: {config.in_static}")
     log_string(logger, f"# training samples  : {len(train_dataset)} "
@@ -383,8 +434,11 @@ def train():
 
     # Masked validation baselines (cached on disk after first run)
     log_string(logger, "\ncomputing masked validation baselines ...")
+    baseline_dir = baseline_dir or exp_dir
+    full_train_loader = train_dataloader if samples_per_epoch is None else make_eval_loader(
+        train_dataset, config.batch_size_val)
     val_baselines = get_val_baselines(
-        config, train_dataset, val_dataset, train_dataloader, val_dataloader, exp_dir, logger
+        config, train_dataset, val_dataset, full_train_loader, val_dataloader, baseline_dir, logger
     )
     print_baselines(logger, val_baselines)
 
@@ -408,7 +462,12 @@ def train():
     max_norm = config.max_norm
 
     best_loss_val = float('inf')
+    best = {'val_mse': float('nan'), 'val_rmse': float('nan'), 'val_mae': float('nan'), 'best_epoch': None}
     mean_loss_val, mean_mae_val = float('nan'), float('nan')
+
+    epochs_path = os.path.join(exp_dir, 'epochs.csv')
+    steps_path = os.path.join(exp_dir, 'steps.csv')
+    global_step = 0
 
     log_string(logger, 'training on NYC Subway GTFS dataset ...\n')
 
@@ -416,11 +475,17 @@ def train():
         log_string(logger, f'################# Epoch ({epoch + 1}/{config.n_epochs}) #################')
 
         # --- Training ---
+        lr = optimizer.param_groups[0]['lr']
+        rec_train, rec_val = {}, {}
+        if device.type == 'cuda':
+            torch.cuda.reset_peak_memory_stats(device)
+        t_start = time.time()
         mean_loss_train, mean_mae_train, nf_train = run_epoch(
             model, train_dataloader, device, amp_dtype,
             scaler=scaler, optimizer=optimizer, max_norm=max_norm,
-            desc='train', log_every=log_every,
+            desc='train', log_every=log_every, record=rec_train,
         )
+        train_sec = time.time() - t_start
         lr_scheduler.step()
         log_string(
             logger,
@@ -435,10 +500,13 @@ def train():
 
         # --- Validation (every `val_every` epochs, and always on the last one) ---
         do_val = ((epoch + 1) % val_every == 0) or (epoch + 1 == config.n_epochs)
+        val_sec = float('nan')
         if do_val:
+            t_start = time.time()
             mean_loss_val, mean_mae_val, nf_val = run_epoch(
-                model, val_dataloader, device, amp_dtype, desc='val', log_every=log_every,
+                model, val_dataloader, device, amp_dtype, desc='val', log_every=log_every, record=rec_val,
             )
+            val_sec = time.time() - t_start
             log_string(
                 logger,
                 f'Validation masked MSE: {mean_loss_val:.2f} | RMSE: {np.sqrt(mean_loss_val):.2f}s | MAE: {mean_mae_val:.2f}s'
@@ -450,9 +518,42 @@ def train():
             writer.add_scalars("Loss/MSE", {'val': mean_loss_val}, epoch + 1)
             writer.add_scalars("Error/MAE", {'val': mean_mae_val}, epoch + 1)
 
+        # --- Per-step and per-epoch logs ---
+        steps = [
+            {'epoch': epoch + 1, 'step': global_step + i + 1, 'lr': lr, 'loss_mse': l, 'grad_norm': g}
+            for i, (l, g) in enumerate(zip(rec_train['step_loss'], rec_train['step_grad_norm']))
+        ]
+        global_step += len(steps)
+        append_csv(steps_path, steps)
+        for row in steps[::10]:
+            writer.add_scalar("Step/loss_mse", row['loss_mse'], row['step'])
+            writer.add_scalar("Step/grad_norm", row['grad_norm'], row['step'])
+
+        grad_norms = np.asarray(rec_train['step_grad_norm'])
+        nan = float('nan')
+        epoch_row = {
+            'epoch': epoch + 1, 'lr': lr,
+            'train_mse': mean_loss_train, 'train_rmse': float(np.sqrt(mean_loss_train)), 'train_mae': mean_mae_train,
+            'val_mse': mean_loss_val if do_val else nan,
+            'val_rmse': float(np.sqrt(mean_loss_val)) if do_val else nan,
+            'val_mae': mean_mae_val if do_val else nan,
+            'grad_norm_mean': float(grad_norms.mean()), 'grad_norm_sd': float(grad_norms.std()),
+            'grad_norm_max': float(grad_norms.max()), 'nonfinite_steps': nf_train,
+            'train_sec': train_sec, 'val_sec': val_sec,
+            'gpu_mem_gb': torch.cuda.max_memory_allocated(device) / 1e9 if device.type == 'cuda' else nan,
+        }
+        for h in range(config.delta_t_f):
+            epoch_row[f'val_rmse_h{h + 1}'] = float(np.sqrt(rec_val['horizon_mse'][h])) if do_val else nan
+            epoch_row[f'val_mae_h{h + 1}'] = rec_val['horizon_mae'][h] if do_val else nan
+        append_csv(epochs_path, [epoch_row])
+        writer.add_scalar("Grad/norm_mean", epoch_row['grad_norm_mean'], epoch + 1)
+        writer.add_scalar("Time/train_sec", train_sec, epoch + 1)
+
         # --- Save Checkpoints ---
         if do_val and mean_loss_val < best_loss_val:
             best_loss_val = mean_loss_val
+            best = {'val_mse': mean_loss_val, 'val_rmse': float(np.sqrt(mean_loss_val)),
+                    'val_mae': mean_mae_val, 'best_epoch': epoch + 1}
             is_best = True
         else:
             is_best = False
@@ -481,7 +582,47 @@ def train():
 
         log_string(logger, '')
 
+    if evaluate_test and best['best_epoch'] is not None:
+        # Only the best validation checkpoint is scored on the test split
+        test_dataset = build_dataset(config, 'test')
+        test_dataloader = make_eval_loader(test_dataset, config.batch_size_val)
+        checkpoint = torch.load(os.path.join(exp_dir, 'best_model.pth'), map_location=device, weights_only=False)
+        model.load_state_dict(checkpoint['model_state_dict'])
+        rec_test = {}
+        test_mse, test_mae, _ = run_epoch(
+            model, test_dataloader, device, amp_dtype, desc='test', log_every=log_every, record=rec_test)
+        best.update(test_mse=test_mse, test_rmse=float(np.sqrt(test_mse)), test_mae=test_mae)
+        for h in range(config.delta_t_f):
+            best[f'test_rmse_h{h + 1}'] = float(np.sqrt(rec_test['horizon_mse'][h]))
+            best[f'test_mae_h{h + 1}'] = rec_test['horizon_mae'][h]
+        log_string(logger, f"Test (best epoch {best['best_epoch']}) RMSE: {best['test_rmse']:.2f}s | MAE: {test_mae:.2f}s")
+        log_string(logger, "test baselines:")
+        print_baselines(logger, get_val_baselines(
+            config, train_dataset, test_dataset, full_train_loader, test_dataloader, baseline_dir, logger,
+            cache_name='test_baselines_cache.json'))
+
     writer.close()
+    return best
+
+
+def measure_speed(config, train_days=None, n_steps=40, n_warmup=10):
+    """Seconds per training window and per evaluation window on this machine."""
+    device = torch.device('cuda')
+    train_dataset = build_dataset(config, 'train', train_days)
+    timings = []
+    model = Model(config).to(device)
+    optimizer = get_optimizer(model, config, device)
+    amp_dtype = torch.bfloat16 if torch.cuda.get_device_capability(device)[0] >= 8 else torch.float16
+    scaler = torch.amp.GradScaler('cuda', enabled=amp_dtype == torch.float16)
+    for opt, batch_size in ((optimizer, config.batch_size_train), (None, config.batch_size_val)):
+        for steps in (n_warmup, n_steps):  # the first pass only warms up
+            _, loader = build_train_loader(config, train_dataset, device, DummyLogger(), steps * batch_size)
+            start = time.time()
+            run_epoch(model, loader, device, amp_dtype, scaler=scaler, optimizer=opt, max_norm=config.max_norm,
+                      desc='speed test', record={})
+            elapsed = time.time() - start
+        timings.append(elapsed / loader.n_samples)
+    return tuple(timings)
 
 
 if __name__ == '__main__':

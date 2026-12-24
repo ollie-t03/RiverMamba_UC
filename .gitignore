@@ -6,3 +6,4 @@ __pycache__/
 src/gtfs_archive/
 src/processed
 src/tensors_out/
+remote_run/
