@@ -91,7 +91,7 @@ def fit_samples_to_budget(config, train_days, n_runs, seconds):
     per_run = 0.8 * seconds / n_runs - overhead - eval_sec * (config.n_epochs * n_val + n_test)
     samples = min(n_train, int(per_run / (config.n_epochs * train_sec)))
     print(f"Speed: {train_sec * 1000:.1f} ms per training window, {eval_sec * 1000:.1f} ms per evaluation window")
-    if samples < 50 * config.batch_size_train:
+    if samples < min(n_train, 50 * config.batch_size_train):
         raise ValueError(
             f"{seconds / 3600:.1f} h is too short for {n_runs} runs of {config.n_epochs} epochs on this machine. "
             f"Use fewer --methods, --seeds or --n_epochs.")

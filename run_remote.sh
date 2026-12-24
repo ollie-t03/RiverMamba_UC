@@ -17,6 +17,9 @@ METHODS=${METHODS:-"route_chain ilp_route dfs bfs shortest_path identity random"
 EPOCHS=${EPOCHS:-8}
 TOTAL_HOURS=${TOTAL_HOURS:-12}        # wall clock for everything, including the downloads
 BIN_MIN=${BIN_MIN:-2}                 # minutes per time bin
+DELTA_T=${DELTA_T:-4}                 # input time bins
+DELTA_T_F=${DELTA_T_F:-7}             # forecast time bins
+BATCH=${BATCH:-16}
 WORKERS=${WORKERS:-4}                 # parallel downloads
 PYTHON=${PYTHON:-}                    # existing Python with torch + mamba_ssm (default: own venv)
 EXTRA_ARGS=${EXTRA_ARGS:-}            # passed on to experiment.py / config.py
@@ -33,7 +36,7 @@ DOWNLOADS=$RUN/data/downloads
 mkdir -p "$LOGS" "$DATA" "$DOWNLOADS"
 
 if [ -z "${FOREGROUND:-}" ]; then
-    export START END SEEDS METHODS EPOCHS TOTAL_HOURS BIN_MIN WORKERS PYTHON EXTRA_ARGS T0 STAMP
+    export START END SEEDS METHODS EPOCHS TOTAL_HOURS BIN_MIN DELTA_T DELTA_T_F BATCH WORKERS PYTHON EXTRA_ARGS T0 STAMP
     FOREGROUND=1 nohup setsid bash "$ROOT/run_remote.sh" >> "$LOGS/run.log" 2>&1 < /dev/null &
     echo "Started. Follow it with:"
     echo "  tail -f $LOGS/run.log"
@@ -106,7 +109,7 @@ fi
     "$PYTHON" -c 'from importlib.metadata import distributions as d; print("\n".join(sorted(x.name + "==" + x.version for x in d())))'
 } > "$LOGS/system.txt" 2>&1
 { git -C "$ROOT" log -1; git -C "$ROOT" status --short; git -C "$ROOT" diff; } > "$LOGS/code_version.txt" 2>&1 || true
-(set -o posix; set) | grep -E '^(START|END|SEEDS|METHODS|EPOCHS|TOTAL_HOURS|BIN_MIN|PYTHON|EXTRA_ARGS)=' > "$LOGS/settings.txt"
+(set -o posix; set) | grep -E '^(START|END|SEEDS|METHODS|EPOCHS|TOTAL_HOURS|BIN_MIN|DELTA_T|DELTA_T_F|BATCH|PYTHON|EXTRA_ARGS)=' > "$LOGS/settings.txt"
 nvidia-smi --query-gpu=timestamp,utilization.gpu,memory.used,temperature.gpu,power.draw,clocks.sm \
     --format=csv -l 30 > "$LOGS/gpu_usage.csv" 2>&1 &
 MONITOR=$!
@@ -139,4 +142,5 @@ echo "$HOURS h left for training"
 # shellcheck disable=SC2086
 stage train "$PYTHON" -W ignore experiment.py serializations --months 120 \
     --methods $METHODS --seeds $SEEDS --max_hours "$HOURS" --n_epochs "$EPOCHS" \
+    --delta_t "$DELTA_T" --delta_t_f "$DELTA_T_F" --batch_size_train "$BATCH" --batch_size_val "$BATCH" \
     --tensors_dir "$DATA/tensors" --dir_log "$LOGS" $EXTRA_ARGS

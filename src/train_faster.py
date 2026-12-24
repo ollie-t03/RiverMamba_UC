@@ -40,6 +40,7 @@ class Model(torch.nn.Module):
         self.encoder = EncoderMamba2(
             in_dynamic=config.in_dynamic,
             in_static=config.in_static,
+            delta_t=config.delta_t,
             embed_dynamic=config.en_embed_dim[0],
             embed_dim=config.en_embed_dim,
             depths=config.en_depths,
