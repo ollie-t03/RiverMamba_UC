@@ -161,7 +161,7 @@ def make_loader(dataset, batch_size, shuffle, n_workers, pin_memory):
 
 def compute_val_baselines(train_dataloader, val_dataloader):
     """
-    Exact masked MSE, RMSE, and MAE on validation scheduled-arrival cells (y_mask == 1)
+    Exact masked MSE, RMSE, MAE, and per-timebin MAE on validation scheduled-arrival cells (y_mask == 1)
     for three baselines:
       1. zero        : predicts 0.0 everywhere
       2. persistence : repeats the last active train delay at each node (x_dynamic[:, -1, :, 2])
@@ -186,8 +186,9 @@ def compute_val_baselines(train_dataloader, val_dataloader):
     else:
         node_mean = torch.zeros(1, dtype=torch.float64)
 
-    stats = {n: {'se': 0.0, 'ae': 0.0} for n in ('zero', 'persistence', 'node_mean')}
+    stats = {n: {'se': 0.0, 'ae': 0.0, 'ae_bin': 0.0} for n in ('zero', 'persistence', 'node_mean')}
     total_obs = 0.0
+    total_obs_bin = 0.0
 
     for data_i in val_dataloader:
         target = data_i['y_target'].cpu().double()
@@ -203,13 +204,18 @@ def compute_val_baselines(train_dataloader, val_dataloader):
             diff = (pred - target) * mask
             stats[name]['se'] += (diff ** 2).sum().item()
             stats[name]['ae'] += diff.abs().sum().item()
+            stats[name]['ae_bin'] = stats[name]['ae_bin'] + diff.abs().sum(dim=(0, 1))
         total_obs += mask.sum().item()
+        total_obs_bin = total_obs_bin + mask.sum(dim=(0, 1))
 
     denom = max(1.0, total_obs)
     results = {}
     for name, s in stats.items():
         mse = s['se'] / denom
-        results[name] = {'mse': mse, 'rmse': float(np.sqrt(mse)), 'mae': float(s['ae'] / denom)}
+        results[name] = {
+            'mse': mse, 'rmse': float(np.sqrt(mse)), 'mae': float(s['ae'] / denom),
+            'mae_per_bin': (s['ae_bin'] / total_obs_bin.clamp_min(1.0)).tolist(),
+        }
     return results
 
 
@@ -222,6 +228,7 @@ def get_val_baselines(config, train_dataset, val_dataset, train_dataloader, val_
         'n_points': config.n_points,
         'n_train': len(train_dataset),
         'n_val': len(val_dataset),
+        'metrics': 'mae_per_bin',
     }, sort_keys=True)
     key = hashlib.md5(key_src.encode()).hexdigest()
     cache_path = os.path.join(exp_dir, cache_name)
@@ -242,12 +249,20 @@ def get_val_baselines(config, train_dataset, val_dataset, train_dataloader, val_
     return baselines
 
 
-def print_baselines(logger, baselines):
+def format_per_bin_mae(mae_per_bin, bin_min):
+    return " | ".join(
+        f"+{(t + 1) * bin_min}m: {mae:.2f}s" for t, mae in enumerate(mae_per_bin)
+    )
+
+
+def print_baselines(logger, baselines, bin_min=None):
     for name, m in baselines.items():
         log_string(
             logger,
             f'Baseline [{name:<12}] MSE: {m["mse"]:.2f} | RMSE: {m["rmse"]:.2f}s | MAE: {m["mae"]:.2f}s'
         )
+        if bin_min is not None:
+            log_string(logger, f'  per-bin MAE          : {format_per_bin_mae(m["mae_per_bin"], bin_min)}')
 
 
 # ------------------------------------------------------------------
@@ -433,6 +448,8 @@ def train(config=None, train_days=None, samples_per_epoch=None, baseline_dir=Non
     log_string(logger, f"# validation samples: {len(val_dataset)} "
                        f"(dropped {val_dataset.n_windows_empty} windows with no scheduled-arrival targets)")
 
+    bin_min = 1440 // val_dataset.bins_per_day
+
     # Masked validation baselines (cached on disk after first run)
     log_string(logger, "\ncomputing masked validation baselines ...")
     baseline_dir = baseline_dir or exp_dir
@@ -441,7 +458,7 @@ def train(config=None, train_days=None, samples_per_epoch=None, baseline_dir=Non
     val_baselines = get_val_baselines(
         config, train_dataset, val_dataset, full_train_loader, val_dataloader, baseline_dir, logger
     )
-    print_baselines(logger, val_baselines)
+    print_baselines(logger, val_baselines, bin_min=bin_min)
 
     # Model setup
     log_string(logger, "\nloading the model ...")
@@ -465,6 +482,7 @@ def train(config=None, train_days=None, samples_per_epoch=None, baseline_dir=Non
     best_loss_val = float('inf')
     best = {'val_mse': float('nan'), 'val_rmse': float('nan'), 'val_mae': float('nan'), 'best_epoch': None}
     mean_loss_val, mean_mae_val = float('nan'), float('nan')
+    mae_val_per_bin = [float('nan')] * config.delta_t_f
 
     epochs_path = os.path.join(exp_dir, 'epochs.csv')
     steps_path = os.path.join(exp_dir, 'steps.csv')
@@ -508,16 +526,23 @@ def train(config=None, train_days=None, samples_per_epoch=None, baseline_dir=Non
                 model, val_dataloader, device, amp_dtype, desc='val', log_every=log_every, record=rec_val,
             )
             val_sec = time.time() - t_start
+            mae_val_per_bin = rec_val['horizon_mae']
             log_string(
                 logger,
                 f'Validation masked MSE: {mean_loss_val:.2f} | RMSE: {np.sqrt(mean_loss_val):.2f}s | MAE: {mean_mae_val:.2f}s'
             )
             if nf_val:
                 log_string(logger, f'WARNING: {nf_val} non-finite validation loss step(s) this epoch')
-            print_baselines(logger, val_baselines)
+            log_string(logger, f"  per-bin MAE          : {format_per_bin_mae(rec_val['horizon_mae'], bin_min)}")
+            print_baselines(logger, val_baselines, bin_min=bin_min)
 
             writer.add_scalars("Loss/MSE", {'val': mean_loss_val}, epoch + 1)
             writer.add_scalars("Error/MAE", {'val': mean_mae_val}, epoch + 1)
+            writer.add_scalars(
+                "Error/MAE_by_horizon",
+                {f'+{(t + 1) * bin_min}m': mae for t, mae in enumerate(rec_val['horizon_mae'])},
+                epoch + 1,
+            )
 
         # --- Per-step and per-epoch logs ---
         steps = [
@@ -568,6 +593,7 @@ def train(config=None, train_days=None, samples_per_epoch=None, baseline_dir=Non
             'train_mae': mean_mae_train,
             'val_loss': mean_loss_val,
             'val_mae': mean_mae_val,
+            'val_mae_per_bin': mae_val_per_bin,
             'best_val_loss': best_loss_val,
             'val_baselines': val_baselines,
         }
@@ -597,10 +623,11 @@ def train(config=None, train_days=None, samples_per_epoch=None, baseline_dir=Non
             best[f'test_rmse_h{h + 1}'] = float(np.sqrt(rec_test['horizon_mse'][h]))
             best[f'test_mae_h{h + 1}'] = rec_test['horizon_mae'][h]
         log_string(logger, f"Test (best epoch {best['best_epoch']}) RMSE: {best['test_rmse']:.2f}s | MAE: {test_mae:.2f}s")
+        log_string(logger, f"  per-bin MAE          : {format_per_bin_mae(rec_test['horizon_mae'], bin_min)}")
         log_string(logger, "test baselines:")
         print_baselines(logger, get_val_baselines(
             config, train_dataset, test_dataset, full_train_loader, test_dataloader, baseline_dir, logger,
-            cache_name='test_baselines_cache.json'))
+            cache_name='test_baselines_cache.json'), bin_min=bin_min)
 
     writer.close()
     return best

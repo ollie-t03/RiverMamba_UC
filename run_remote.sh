@@ -11,16 +11,16 @@
 #
 # Settings, override with e.g.  METHODS="route_chain ilp_route" bash run_remote.sh
 START=${START:-2024-01-01}            # data range; 3 months fit in 16 GB of RAM
-END=${END:-2024-03-31}
+END=${END:-2024-012-31}
 SEEDS=${SEEDS:-"42 43 44"}
 METHODS=${METHODS:-"route_chain ilp_route dfs bfs shortest_path identity random"}
 EPOCHS=${EPOCHS:-8}
 TOTAL_HOURS=${TOTAL_HOURS:-12}        # wall clock for everything, including the downloads
 BIN_MIN=${BIN_MIN:-2}                 # minutes per time bin
-DELTA_T=${DELTA_T:-4}                 # input time bins
-DELTA_T_F=${DELTA_T_F:-7}             # forecast time bins
+DELTA_T=${DELTA_T:-16}                 # input time bins
+DELTA_T_F=${DELTA_T_F:-16}             # forecast time bins
 BATCH=${BATCH:-16}
-WORKERS=${WORKERS:-4}                 # parallel downloads
+WORKERS=${WORKERS:-8}                 # parallel downloads
 PYTHON=${PYTHON:-}                    # existing Python with torch + mamba_ssm (default: own venv)
 EXTRA_ARGS=${EXTRA_ARGS:-}            # passed on to experiment.py / config.py
 # ------------------------------------------------------------------
