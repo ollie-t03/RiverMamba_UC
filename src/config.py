@@ -11,6 +11,8 @@ import pickle
 from click import parser
 import numpy as np
 
+from serialization.serialization import SERIALIZATION_METHODS
+
 
 def str2bool(v):
     if isinstance(v, bool):
@@ -149,7 +151,7 @@ def add_all_arguments(parser):
     parser.add_argument('--n_points', type=int, default=None,
                         help='number of subway stations (auto-detected from tensors.npz if None)')
     parser.add_argument('--graph_vertex_order', type=str, default='route_chain',
-                        choices=['route_chain', 'ilp_route', 'dfs', 'bfs', 'shortest_path', 'identity', 'random'],
+                        choices=list(SERIALIZATION_METHODS),
                         help='graph serialization traversal order')
     parser.add_argument('--nan_fill', type=float, default=0.0, help='value used to fill NaNs')
     parser.add_argument('--is_norm', type=str2bool, default=False, help='whether to normalize delay values')
@@ -189,11 +191,12 @@ def add_all_arguments(parser):
     return parser
 
 
-def read_arguments(train=True, print=True, save=True):
+def read_arguments(train=True, print=True, save=True, argv=None):
+    # argv: list of command line arguments to parse instead of sys.argv
     parser = argparse.ArgumentParser()
     parser = add_all_arguments(parser)
     parser.add_argument('--phase', type=str, default='train')
-    config = parser.parse_args()
+    config = parser.parse_args(argv)
     config.phase = 'train' if train else 'test'
 
     # Auto-detect node count N and static feature dim from tensors.npz if not explicitly overridden

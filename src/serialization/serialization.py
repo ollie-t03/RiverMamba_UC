@@ -9,6 +9,9 @@ from pathlib import Path
 import numpy as np
 import torch
 
+# Every distinct ordering supported by get_graph_vertex_order ("greedy" is an alias of "shortest_path")
+SERIALIZATION_METHODS = ('route_chain', 'ilp_route', 'dfs', 'bfs', 'shortest_path', 'identity', 'random')
+
 
 def _dfs_order(adj: np.ndarray) -> list[int]:
     n = adj.shape[0]

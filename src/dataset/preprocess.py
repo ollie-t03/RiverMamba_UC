@@ -379,7 +379,7 @@ def main():
 
         df, stats = process_day(day, trips_df, st_df, static, mode, args.tol, st_mode)
 
-        # Atomic write so interrupted runs never leave partial files
+
         tmp_path = out_path.with_suffix(".parquet.tmp")
         df.to_parquet(tmp_path, index=False)
         os.replace(tmp_path, out_path)

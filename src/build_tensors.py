@@ -930,7 +930,6 @@ def main():
             df = dfb[dfb["split"] == split].reset_index(drop=True)
             if len(df) == 0:
                 continue
-
             y = df["delay_s"].to_numpy()
             pers, ok = persistence(df, last, delay, t0, bin_sec, a.horizon_min, a.lookback_min)
 
