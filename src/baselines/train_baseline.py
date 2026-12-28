@@ -182,6 +182,8 @@ def parse_args():
     ap.add_argument("--gpu_id", type=str, default="0")
     ap.add_argument("--gpu_preload", type=str2bool, default=False)
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--resume", type=str, default=None,
+                    help="path to last_checkpoint.pth to resume training from (or 'auto' to load <exp_dir>/last_checkpoint.pth)")
     return ap.parse_args()
 
 
@@ -271,10 +273,31 @@ def main():
     amp_dtype = torch.bfloat16 if use_bf16 else (torch.float16 if device.type == "cuda" else torch.float32)
     scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda" and amp_dtype == torch.float16))
 
+    start_epoch = 0
     best_val_mse = float("inf")
     history = []
 
-    for epoch in range(args.n_epochs):
+    resume_path = None
+    if args.resume is not None:
+        resume_path = (exp_dir / "last_checkpoint.pth") if args.resume == "auto" else Path(args.resume)
+    if resume_path is not None and resume_path.exists():
+        print(f"resuming from {resume_path} ...")
+        ckpt = torch.load(resume_path, map_location=device, weights_only=False)
+        model.load_state_dict(ckpt["model_state_dict"])
+        optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+        scheduler.load_state_dict(ckpt["scheduler_state_dict"])
+        start_epoch = int(ckpt["epoch"])
+        best_val_mse = float(ckpt.get("best_val_mse", ckpt.get("val_mse", float("inf"))))
+        metrics_path = exp_dir / "metrics.json"
+        if metrics_path.exists():
+            with open(metrics_path, "r") as f:
+                saved = json.load(f)
+            history = saved.get("history", [])[:start_epoch]
+        print(f"  resumed at epoch {start_epoch + 1}/{args.n_epochs} (best_val_mse={best_val_mse:.2f})")
+    elif resume_path is not None:
+        print(f"WARNING: resume checkpoint {resume_path} not found; starting from epoch 1.")
+
+    for epoch in range(start_epoch, args.n_epochs):
         t_start = time.time()
         print(f"################# Epoch ({epoch + 1}/{args.n_epochs}) #################")
 

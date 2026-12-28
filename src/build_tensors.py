@@ -27,9 +27,11 @@ Usage:
 import argparse
 import glob
 import json
+import os
 import re
 import zipfile
 from collections import Counter, defaultdict
+from concurrent.futures import ProcessPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -240,6 +242,16 @@ def build_gtfs_schedule_mask(gtfs_dir, days, abs_day0, t0, bin_sec, T, nidx):
         merged = merged.dropna(subset=["node"])
         merged["node"] = merged["node"].astype(np.int32)
 
+        # Pre-group by service_id once per zip so day loops do O(1) dict lookups
+        svc_arrays = {}
+        for svc_id, grp in merged.groupby("service_id", sort=False):
+            svc_arrays[svc_id] = (
+                grp["arr_sec_tod"].to_numpy(dtype=np.float64),
+                grp["node"].to_numpy(dtype=np.int32),
+            )
+        del merged
+
+        print(f"  GTFS {zpath.name}: {len(svc_arrays)} services, {len(day_list)} days ...")
         for d_off, dt in day_list:
             # Check service day d_off (and d_off - 1 for after-midnight 24:xx trips)
             for shift in (0, -1):
@@ -247,16 +259,17 @@ def build_gtfs_schedule_mask(gtfs_dir, days, abs_day0, t0, bin_sec, T, nidx):
                 svcs = active_services(cal, cald, svc_dt)
                 if not svcs:
                     continue
-                sub = merged[merged["service_id"].isin(svcs)]
-                if len(sub) == 0:
-                    continue
                 svc_midnight = float((abs_day0 + d_off + shift) * 86400)
-                abs_sec = svc_midnight + sub["arr_sec_tod"].to_numpy()
-                bins = ((abs_sec - t0) // bin_sec).astype(np.int64)
-                valid = (bins >= 0) & (bins < T)
-                if np.any(valid):
-                    sched_mask[bins[valid], sub["node"].to_numpy()[valid]] = True
-                    total_hits += int(valid.sum())
+                for svc_id in svcs:
+                    pair = svc_arrays.get(svc_id)
+                    if pair is None:
+                        continue
+                    arr_tod, nodes_s = pair
+                    bins = ((svc_midnight + arr_tod - t0) // bin_sec).astype(np.int64)
+                    valid = (bins >= 0) & (bins < T)
+                    if np.any(valid):
+                        sched_mask[bins[valid], nodes_s[valid]] = True
+                        total_hits += int(valid.sum())
 
     return sched_mask, total_hits > 0
 
@@ -468,6 +481,19 @@ def compute_laplacian_pe(adj, k=8):
     return standardize_columns(non_trivial)
 
 
+def _scan_day_pass1(args):
+    f, trip_lo, trip_hi, stop_lo, stop_hi = args
+    m, nm, nk = read_filtered_day(f, trip_lo, trip_hi, stop_lo, stop_hi)
+    if nk == 0:
+        return nm, nk, {}, {}
+    vc = m["node_key"].value_counts()
+    nc = {k: int(c) for k, c in vc.items()}
+    abs_days = (m["event_sec"].to_numpy() // 86400).astype(np.int64)
+    uniq_d, cnt_d = np.unique(abs_days, return_counts=True)
+    dc = {int(d_val): int(c_val) for d_val, c_val in zip(uniq_d.tolist(), cnt_d.tolist())}
+    return nm, nk, nc, dc
+
+
 # --------------------------------------------------------------------- main
 def main():
     ap = argparse.ArgumentParser()
@@ -491,6 +517,10 @@ def main():
                     help="minimum training-split trip transitions between two nodes to keep a directed track edge")
     ap.add_argument("--lap-pe-dim", type=int, default=8,
                     help="number of graph Laplacian eigenvector positional encodings in x_static")
+    ap.add_argument("--workers", type=int, default=max(1, min(16, os.cpu_count() or 1)),
+                    help="number of worker processes for Pass 1 scanning")
+    ap.add_argument("--compress", action="store_true",
+                    help="gzip-compress tensors.npz (slower write/load, smaller disk usage)")
     ap.add_argument("--seed", type=int, default=42, help="random seed for day-level train/val/test split")
     a = ap.parse_args()
     assert 1440 % a.bin_min == 0, "--bin-min must divide 1440"
@@ -509,19 +539,18 @@ def main():
     total_matched = 0
     total_kept = 0
 
-    for f in files:
-        m, nm, nk = read_filtered_day(f, a.trip_lo, a.trip_hi, a.stop_lo, a.stop_hi)
+    pass1_tasks = [(f, a.trip_lo, a.trip_hi, a.stop_lo, a.stop_hi) for f in files]
+    if a.workers > 1 and len(pass1_tasks) > 1:
+        with ProcessPoolExecutor(max_workers=a.workers) as ex:
+            results = list(ex.map(_scan_day_pass1, pass1_tasks))
+    else:
+        results = [_scan_day_pass1(t) for t in pass1_tasks]
+
+    for nm, nk, nc, dc in results:
         total_matched += nm
         total_kept += nk
-        if nk == 0:
-            continue
-        vc = m["node_key"].value_counts()
-        for k, c in vc.items():
-            node_counts[k] += int(c)
-        abs_days = (m["event_sec"].to_numpy() // 86400).astype(np.int64)
-        uniq_d, cnt_d = np.unique(abs_days, return_counts=True)
-        for d_val, c_val in zip(uniq_d.tolist(), cnt_d.tolist()):
-            day_counts[d_val] += c_val
+        node_counts.update(nc)
+        day_counts.update(dc)
 
     if total_matched == 0:
         raise SystemExit("No matched stop events found.")
@@ -871,7 +900,9 @@ def main():
         f"scheduled arrivals {sched_mask.mean():.2%}, "
         f"matched targets {mask.mean():.2%}"
     )
-    np.savez_compressed(
+    save_fn = np.savez_compressed if a.compress else np.savez
+    print(f"saving {out / 'tensors.npz'} (compress={a.compress}) ...")
+    save_fn(
         out / "tensors.npz",
         active_mask=active_mask,
         sec_since_arr=sec_since_arr,

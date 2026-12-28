@@ -479,18 +479,47 @@ def train(config=None, train_days=None, samples_per_epoch=None, baseline_dir=Non
     scaler = torch.amp.GradScaler('cuda', enabled=(device.type == 'cuda' and amp_dtype == torch.float16))
     max_norm = config.max_norm
 
+    start_epoch = 0
     best_loss_val = float('inf')
     best = {'val_mse': float('nan'), 'val_rmse': float('nan'), 'val_mae': float('nan'), 'best_epoch': None}
     mean_loss_val, mean_mae_val = float('nan'), float('nan')
     mae_val_per_bin = [float('nan')] * config.delta_t_f
 
+    resume_arg = getattr(config, 'training_checkpoint', None)
+    if resume_arg is not None:
+        resume_path = os.path.join(exp_dir, 'last_checkpoint.pth') if resume_arg == 'auto' else resume_arg
+        if os.path.exists(resume_path):
+            log_string(logger, f'resuming training from {resume_path} ...')
+            ckpt = torch.load(resume_path, map_location=device, weights_only=False)
+            model.load_state_dict(ckpt['model_state_dict'])
+            optimizer.load_state_dict(ckpt['optimizer_state_dict'])
+            lr_scheduler.load_state_dict(ckpt['scheduler_state_dict'])
+            start_epoch = int(ckpt['epoch'])
+            best_loss_val = float(ckpt.get('best_val_loss', ckpt.get('val_loss', float('inf'))))
+            mean_loss_val = float(ckpt.get('val_loss', float('nan')))
+            mean_mae_val = float(ckpt.get('val_mae', float('nan')))
+            mae_val_per_bin = ckpt.get('val_mae_per_bin', [float('nan')] * config.delta_t_f)
+            best_ckpt_path = os.path.join(exp_dir, 'best_model.pth')
+            if os.path.exists(best_ckpt_path):
+                bckpt = torch.load(best_ckpt_path, map_location='cpu', weights_only=False)
+                b_mse = float(bckpt.get('val_loss', best_loss_val))
+                best = {
+                    'val_mse': b_mse,
+                    'val_rmse': float(np.sqrt(b_mse)) if np.isfinite(b_mse) else float('nan'),
+                    'val_mae': float(bckpt.get('val_mae', float('nan'))),
+                    'best_epoch': bckpt.get('epoch'),
+                }
+            log_string(logger, f'  resumed at epoch {start_epoch + 1}/{config.n_epochs} (best_val_loss={best_loss_val:.2f})')
+        else:
+            log_string(logger, f'WARNING: training_checkpoint {resume_path} not found; starting from epoch 1.')
+
     epochs_path = os.path.join(exp_dir, 'epochs.csv')
     steps_path = os.path.join(exp_dir, 'steps.csv')
-    global_step = 0
+    global_step = start_epoch * len(train_dataloader)
 
     log_string(logger, 'training on NYC Subway GTFS dataset ...\n')
 
-    for epoch in range(config.n_epochs):
+    for epoch in range(start_epoch, config.n_epochs):
         log_string(logger, f'################# Epoch ({epoch + 1}/{config.n_epochs}) #################')
 
         # --- Training ---

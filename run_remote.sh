@@ -11,7 +11,7 @@
 #
 # Settings, override with e.g.  METHODS="route_chain ilp_route" bash run_remote.sh
 START=${START:-2024-01-01}            # data range; 3 months fit in 16 GB of RAM
-END=${END:-2024-012-31}
+END=${END:-2024-12-31}
 SEEDS=${SEEDS:-"42 43 44"}
 METHODS=${METHODS:-"route_chain ilp_route dfs bfs shortest_path identity random"}
 EPOCHS=${EPOCHS:-8}
