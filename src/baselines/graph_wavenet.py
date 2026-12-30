@@ -24,20 +24,16 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
-def _row_normalize_to_sparse(adj: np.ndarray, device: torch.device) -> torch.Tensor:
-    """Row-normalize a dense 2D adjacency matrix and convert to a coalesced sparse COO tensor."""
+def _row_normalize(adj: np.ndarray, device: torch.device) -> torch.Tensor:
+    """
+    Row-normalize a 2D adjacency matrix as a contiguous dense float32 tensor.
+    At N ~ 2,100 each matrix is only ~18 MB (9 MB in bf16), so dense Tensor Core
+    `torch.mm` is dramatically faster than fp32 COO `torch.sparse.mm`.
+    """
     adj = adj.astype(np.float32, copy=False)
-    rowsum = adj.sum(axis=1)
-    rows, cols = np.nonzero(adj)
-    if len(rows) == 0:
-        idx = torch.zeros((2, 0), dtype=torch.long, device=device)
-        vals = torch.zeros((0,), dtype=torch.float32, device=device)
-        return torch.sparse_coo_tensor(idx, vals, size=adj.shape, device=device).coalesce()
-
-    vals = adj[rows, cols] / np.maximum(rowsum[rows], 1e-12)
-    idx = torch.tensor(np.vstack([rows, cols]), dtype=torch.long, device=device)
-    vals_t = torch.tensor(vals, dtype=torch.float32, device=device)
-    return torch.sparse_coo_tensor(idx, vals_t, size=adj.shape, device=device).coalesce()
+    rowsum = np.maximum(adj.sum(axis=1, keepdims=True), 1e-12)
+    normed = np.where(adj > 0, adj / rowsum, 0.0).astype(np.float32)
+    return torch.tensor(normed, dtype=torch.float32, device=device).contiguous()
 
 
 def build_supports(
@@ -46,7 +42,7 @@ def build_supports(
     device: str | torch.device = "cpu",
 ) -> list[torch.Tensor]:
     """
-    Build normalized sparse support matrices from tensors_out/graph.npz.
+    Build normalized support matrices from tensors_out/graph.npz.
 
     Supported modes:
       - 'identity'         : [] (no static graph; useful for adaptive-only or temporal-only)
@@ -68,43 +64,35 @@ def build_supports(
     np.fill_diagonal(directed_adj, 0.0)
 
     if mode == "fwd":
-        return [_row_normalize_to_sparse(directed_adj, device)]
+        return [_row_normalize(directed_adj, device)]
     if mode == "fwd_bwd":
         return [
-            _row_normalize_to_sparse(directed_adj, device),
-            _row_normalize_to_sparse(directed_adj.T, device),
+            _row_normalize(directed_adj, device),
+            _row_normalize(directed_adj.T, device),
         ]
     if mode == "fwd_bwd_transfer":
         track_sym = np.maximum(directed_adj, directed_adj.T)
         transfer = np.clip(adj - track_sym, 0.0, 1.0)
         return [
-            _row_normalize_to_sparse(directed_adj, device),
-            _row_normalize_to_sparse(directed_adj.T, device),
-            _row_normalize_to_sparse(transfer, device),
+            _row_normalize(directed_adj, device),
+            _row_normalize(directed_adj.T, device),
+            _row_normalize(transfer, device),
         ]
     if mode == "track_sym":
         track_sym = np.maximum(directed_adj, directed_adj.T)
-        return [_row_normalize_to_sparse(track_sym, device)]
+        return [_row_normalize(track_sym, device)]
     if mode == "adj_sym":
-        return [_row_normalize_to_sparse(adj, device)]
+        return [_row_normalize(adj, device)]
 
     raise ValueError(f"Unknown graph mode: {mode}")
 
 
-def _graph_propagate(x: torch.Tensor, support: torch.Tensor) -> torch.Tensor:
-    """
-    Multiply node axis N of x ([B, C, N, T]) by support ([N, N]).
-    Uses a single batched sparse matmul for sparse supports and runs in fp32
-    when inside autocast for CUDA kernel compatibility.
-    """
-    B, C, N, T = x.shape
+def _graph_propagate_2d(x_2d: torch.Tensor, support: torch.Tensor) -> torch.Tensor:
+    """Multiply support ([N, N]) with flattened node-first tensor x_2d ([N, B*C*T])."""
     if support.is_sparse:
-        x_2d = x.permute(2, 0, 1, 3).reshape(N, B * C * T)
-        with torch.amp.autocast(device_type=x.device.type, enabled=False):
-            out_2d = torch.sparse.mm(support.float(), x_2d.float())
-        out = out_2d.to(x.dtype).reshape(N, B, C, T).permute(1, 2, 0, 3).contiguous()
-        return out
-    return torch.einsum("vw,bcwt->bcvt", support.to(x.dtype), x)
+        with torch.amp.autocast(device_type=x_2d.device.type, enabled=False):
+            return torch.sparse.mm(support.float(), x_2d.float()).to(x_2d.dtype)
+    return torch.mm(support.to(x_2d.dtype), x_2d)
 
 
 class DiffusionGCN(nn.Module):
@@ -125,16 +113,23 @@ class DiffusionGCN(nn.Module):
         self.dropout = dropout
 
     def forward(self, x: torch.Tensor, supports: list[torch.Tensor]) -> torch.Tensor:
-        out = [x]
+        # Permute to node-first [N, B*C*T] ONCE instead of once per support/hop
+        B, C, N, T = x.shape
+        x0_2d = x.permute(2, 0, 1, 3).reshape(N, B * C * T)
+        out_2d = [x0_2d]
         for a in supports:
-            x1 = _graph_propagate(x, a)
-            out.append(x1)
+            a_t = a.to(x0_2d.dtype)
+            x1 = _graph_propagate_2d(x0_2d, a_t)
+            out_2d.append(x1)
             for _ in range(2, self.order + 1):
-                x2 = _graph_propagate(x1, a)
-                out.append(x2)
+                x2 = _graph_propagate_2d(x1, a_t)
+                out_2d.append(x2)
                 x1 = x2
 
-        h = torch.cat(out, dim=1)
+        # Stack along channel dim directly: each item is [N, B*C*T]
+        h = torch.stack(out_2d, dim=0)                                    # [K_tot, N, B*C*T]
+        h = h.view(len(out_2d), N, B, C, T).permute(2, 0, 3, 1, 4)        # [B, K_tot, C, N, T]
+        h = h.reshape(B, self.c_total, N, T).contiguous()
         h = self.mlp(h)
         h = F.dropout(h, p=self.dropout, training=self.training)
         return h

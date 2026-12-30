@@ -174,6 +174,8 @@ def parse_args():
     ap.add_argument("--loss", type=str, default="mse", choices=["mse", "mae"])
     ap.add_argument("--batch_size_train", type=int, default=16)
     ap.add_argument("--batch_size_val", type=int, default=16)
+    ap.add_argument("--train_stride", type=int, default=1,
+                    help="subsampling stride for training windows (e.g. 4 cuts overlapping windows 4x; val is untouched)")
     ap.add_argument("--n_epochs", type=int, default=50)
     ap.add_argument("--lr", type=float, default=1e-3)
     ap.add_argument("--lr_min", type=float, default=1e-5)
@@ -208,6 +210,8 @@ def main():
         delta_t=args.delta_t,
         delta_t_f=args.delta_t_f,
     )
+    if args.train_stride > 1:
+        train_dataset.starts = train_dataset.starts[::args.train_stride].contiguous()
     val_dataset = SubwayDelayDataset(
         tensors_dir=args.tensors_dir,
         split="val",
