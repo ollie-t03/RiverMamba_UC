@@ -28,6 +28,8 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from baselines.graph_wavenet import GraphWaveNet, build_supports
+from baselines.gru import GRUBaseline
+from baselines.stgcn import STGCN, build_cheb_polynomials
 from dataset.dataset import GPUBatchLoader, PrefetchBatchLoader, SubwayDelayDataset
 
 
@@ -140,7 +142,7 @@ def make_loader(dataset, batch_size, shuffle, seed, device, gpu_preload):
 
 def parse_args():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--model", type=str, default="graph_wavenet", choices=["graph_wavenet"])
+    ap.add_argument("--model", type=str, default="graph_wavenet", choices=["graph_wavenet", "stgcn", "gru"])
     ap.add_argument("--name", type=str, default="gwnet_baseline")
     ap.add_argument("--dir_log", type=str, default="./log")
     ap.add_argument("--tensors_dir", type=str, default="./tensors_out")
@@ -150,16 +152,20 @@ def parse_args():
     ap.add_argument("--in_dynamic", type=int, default=5)
     ap.add_argument("--in_sched", type=int, default=3)
 
-    # Graph WaveNet options
+    # Shared / graph options
     ap.add_argument(
         "--graph_mode",
         type=str,
-        default="fwd_bwd_transfer",
+        default=None,
         choices=["identity", "fwd", "fwd_bwd", "fwd_bwd_transfer", "track_sym", "adj_sym"],
+        help="defaults to 'fwd_bwd_transfer' for graph_wavenet and 'track_sym' for stgcn",
     )
+    ap.add_argument("--use_sched", type=str2bool, default=True)
+    ap.add_argument("--dropout", type=float, default=0.3)
+
+    # Graph WaveNet options
     ap.add_argument("--add_adaptive", type=str2bool, default=True)
     ap.add_argument("--adp_emb_dim", type=int, default=10)
-    ap.add_argument("--use_sched", type=str2bool, default=True)
     ap.add_argument("--residual_channels", type=int, default=32)
     ap.add_argument("--dilation_channels", type=int, default=32)
     ap.add_argument("--skip_channels", type=int, default=64)
@@ -168,7 +174,17 @@ def parse_args():
     ap.add_argument("--layers", type=int, default=2)
     ap.add_argument("--kernel_size", type=int, default=2)
     ap.add_argument("--gcn_order", type=int, default=2)
-    ap.add_argument("--dropout", type=float, default=0.3)
+
+    # STGCN options
+    ap.add_argument("--stgcn_channels", type=int, default=64)
+    ap.add_argument("--stgcn_spatial_channels", type=int, default=16)
+    ap.add_argument("--cheb_k", type=int, default=3)
+    ap.add_argument("--stgcn_kernel_size", type=int, default=3)
+    ap.add_argument("--stgcn_blocks", type=int, default=2)
+
+    # GRU options
+    ap.add_argument("--hidden_dim", type=int, default=128)
+    ap.add_argument("--num_layers", type=int, default=2)
 
     # Training options
     ap.add_argument("--loss", type=str, default="mse", choices=["mse", "mae"])
@@ -238,35 +254,77 @@ def main():
     print_baselines(val_baselines, bin_min)
 
     graph_path = Path(args.tensors_dir) / "graph.npz"
-    supports = build_supports(graph_path, mode=args.graph_mode, device=device)
-    print(
-        f"\nbuilding {args.model} (graph_mode={args.graph_mode}, "
-        f"n_static_supports={len(supports)}, add_adaptive={args.add_adaptive}, use_sched={args.use_sched}) ..."
-    )
-
-    model = GraphWaveNet(
-        num_nodes=num_nodes,
-        in_dynamic=args.in_dynamic,
-        in_static=in_static,
-        in_sched=args.in_sched,
-        delta_t_f=args.delta_t_f,
-        supports=supports,
-        add_adaptive=args.add_adaptive,
-        adp_emb_dim=args.adp_emb_dim,
-        use_sched=args.use_sched,
-        residual_channels=args.residual_channels,
-        dilation_channels=args.dilation_channels,
-        skip_channels=args.skip_channels,
-        end_channels=args.end_channels,
-        kernel_size=args.kernel_size,
-        blocks=args.blocks,
-        layers=args.layers,
-        gcn_order=args.gcn_order,
-        dropout=args.dropout,
-    ).to(device)
+    if args.model == "graph_wavenet":
+        g_mode = args.graph_mode or "fwd_bwd_transfer"
+        supports = build_supports(graph_path, mode=g_mode, device=device)
+        print(
+            f"\nbuilding graph_wavenet (graph_mode={g_mode}, "
+            f"n_static_supports={len(supports)}, add_adaptive={args.add_adaptive}, use_sched={args.use_sched}) ..."
+        )
+        model = GraphWaveNet(
+            num_nodes=num_nodes,
+            in_dynamic=args.in_dynamic,
+            in_static=in_static,
+            in_sched=args.in_sched,
+            delta_t_f=args.delta_t_f,
+            supports=supports,
+            add_adaptive=args.add_adaptive,
+            adp_emb_dim=args.adp_emb_dim,
+            use_sched=args.use_sched,
+            residual_channels=args.residual_channels,
+            dilation_channels=args.dilation_channels,
+            skip_channels=args.skip_channels,
+            end_channels=args.end_channels,
+            kernel_size=args.kernel_size,
+            blocks=args.blocks,
+            layers=args.layers,
+            gcn_order=args.gcn_order,
+            dropout=args.dropout,
+        ).to(device)
+        extra_info = f"receptive_field: {model.receptive_field} | "
+    elif args.model == "stgcn":
+        g_mode = args.graph_mode or "track_sym"
+        cheb_polys = build_cheb_polynomials(graph_path, mode=g_mode, k=args.cheb_k, device=device)
+        print(
+            f"\nbuilding stgcn (graph_mode={g_mode}, cheb_k={args.cheb_k}, "
+            f"channels={args.stgcn_channels}, spatial={args.stgcn_spatial_channels}, use_sched={args.use_sched}) ..."
+        )
+        model = STGCN(
+            in_dynamic=args.in_dynamic,
+            in_static=in_static,
+            in_sched=args.in_sched,
+            delta_t_f=args.delta_t_f,
+            cheb_polys=cheb_polys,
+            cheb_k=args.cheb_k,
+            hidden_channels=args.stgcn_channels,
+            spatial_channels=args.stgcn_spatial_channels,
+            kernel_size=args.stgcn_kernel_size,
+            num_blocks=args.stgcn_blocks,
+            dropout=args.dropout,
+            use_sched=args.use_sched,
+        ).to(device)
+        extra_info = f"min_time_len: {model.min_time_len} | "
+    elif args.model == "gru":
+        print(
+            f"\nbuilding gru (hidden_dim={args.hidden_dim}, num_layers={args.num_layers}, "
+            f"dropout={args.dropout}, use_sched={args.use_sched}) ..."
+        )
+        model = GRUBaseline(
+            in_dynamic=args.in_dynamic,
+            in_static=in_static,
+            in_sched=args.in_sched,
+            delta_t_f=args.delta_t_f,
+            hidden_dim=args.hidden_dim,
+            num_layers=args.num_layers,
+            dropout=args.dropout,
+            use_sched=args.use_sched,
+        ).to(device)
+        extra_info = ""
+    else:
+        raise ValueError(f"Unknown model: {args.model}")
 
     n_params = count_parameters(model)
-    print(f"receptive_field: {model.receptive_field} | trainable parameters: {n_params:,}\n")
+    print(f"{extra_info}trainable parameters: {n_params:,}\n")
 
     optimizer = torch.optim.Adam(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
