@@ -188,6 +188,9 @@ def add_all_arguments(parser):
     parser.add_argument('--log_every', type=int, default=50,
                     help='steps between progress-bar syncs')
 
+    parser.add_argument('--resume', type=str, default=None,
+                    help="path to last_checkpoint.pth to resume training from (or 'auto' to load <exp_dir>/last_checkpoint.pth)")
+
     return parser
 
 

@@ -276,11 +276,27 @@ def train():
     scaler = torch.amp.GradScaler('cuda', enabled=(device.type == 'cuda' and amp_dtype == torch.float16))
     max_norm = config.max_norm
 
+    start_epoch = 0
     best_loss_val = float('inf')
+
+    resume_arg = getattr(config, 'training_checkpoint', None)
+    if resume_arg is not None:
+        resume_path = os.path.join(exp_dir, 'last_checkpoint.pth') if resume_arg == 'auto' else resume_arg
+        if os.path.exists(resume_path):
+            log_string(logger, f'resuming training from {resume_path} ...')
+            ckpt = torch.load(resume_path, map_location=device, weights_only=False)
+            model.load_state_dict(ckpt['model_state_dict'])
+            optimizer.load_state_dict(ckpt['optimizer_state_dict'])
+            lr_scheduler.load_state_dict(ckpt['scheduler_state_dict'])
+            start_epoch = int(ckpt['epoch'])
+            best_loss_val = float(ckpt.get('best_val_loss', ckpt.get('val_loss', float('inf'))))
+            log_string(logger, f'  resumed at epoch {start_epoch + 1}/{config.n_epochs} (best_val_loss={best_loss_val:.2f})')
+        else:
+            log_string(logger, f'WARNING: training_checkpoint {resume_path} not found; starting from epoch 1.')
 
     log_string(logger, 'training on NYC Subway GTFS dataset ...\n')
 
-    for epoch in range(config.n_epochs):
+    for epoch in range(start_epoch, config.n_epochs):
         log_string(logger, f'################# Epoch ({epoch + 1}/{config.n_epochs}) #################')
 
         # --- Training ---
