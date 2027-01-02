@@ -77,21 +77,28 @@ FREE_GB=$(df -BG --output=avail "$RUN" | tail -1 | tr -dc 0-9)
 [ "$FREE_GB" -ge 25 ] || echo "WARNING: only $FREE_GB GB of disk free, about 25 GB is recommended"
 
 # ---- environment
+retry() {   # finished packages stay cached, so every attempt gets further
+    local i
+    for i in 1 2 3 4 5 6; do
+        "$@" && return 0
+        echo "Attempt $i failed, trying again in 10 s"; sleep 10
+    done
+    return 1
+}
 install_env() {
-    export UV_CACHE_DIR=$RUN/uv_cache
+    export UV_CACHE_DIR=$RUN/uv_cache UV_HTTP_TIMEOUT=600 UV_CONCURRENT_DOWNLOADS=4
     if ! command -v uv > /dev/null; then
         curl -LsSf https://astral.sh/uv/install.sh | UV_UNMANAGED_INSTALL="$RUN/bin" sh
         export PATH=$RUN/bin:$PATH
     fi
     uv venv --clear --python 3.10 "$RUN/venv"
     export VIRTUAL_ENV=$RUN/venv
-    uv pip install torch==2.5.1 torchvision==0.20.1 --index-url https://download.pytorch.org/whl/cu121
-    uv pip install numpy==2.2.6 pandas==2.2.3 scipy==1.14.1 pyarrow==25.0.1 matplotlib==3.9.2 \
+    retry uv pip install torch==2.5.1 torchvision==0.20.1 --index-url https://download.pytorch.org/whl/cu121
+    retry uv pip install numpy==2.2.6 pandas==2.2.3 scipy==1.14.1 pyarrow==25.0.1 matplotlib==3.9.2 \
         tensorboard==2.18.0 timm==1.0.11 einops==0.8.2 transformers==4.57.6 triton==3.1.0 \
         requests==2.32.3 tqdm==4.70.1 click==8.5.1 ninja==1.13.2 packaging setuptools==78.1.0
     # Prebuilt for exactly this Python, torch and CUDA, so no compiler or CUDA toolkit is needed
-    export UV_HTTP_TIMEOUT=600
-    uv pip install --no-deps \
+    retry uv pip install --no-deps \
         "https://github.com/state-spaces/mamba/releases/download/v2.3.0/mamba_ssm-2.3.0%2Bcu12torch2.5cxx11abiFALSE-cp310-cp310-linux_x86_64.whl" \
         "https://github.com/Dao-AILab/causal-conv1d/releases/download/v1.6.0/causal_conv1d-1.6.0%2Bcu12torch2.5cxx11abiFALSE-cp310-cp310-linux_x86_64.whl"
 }
